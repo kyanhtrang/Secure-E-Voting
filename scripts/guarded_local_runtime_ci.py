@@ -7,6 +7,7 @@ only this test coordinator removes its own resources in finally.
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import timedelta
+import errno
 import hashlib
 import logging
 import os
@@ -90,6 +91,36 @@ def raw_connect(plan,kind,login,password,*,transport,maintenance=False):
     except BaseException: conn.close(); raise
 
 
+def verify_partial_startup(transport):
+    """Expect only the deliberate occupied Voting socket, never another failure.
+
+    The caller retains ownership of this supervisor until cleanup completes.
+    Unexpected initialization/start/stop errors retain their original predicate.
+    """
+    try:
+        with container_check('relay_partial_listener'):
+            occupied = socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+        with occupied:
+            with container_check('relay_partial_listener'):
+                occupied.bind(('127.0.0.1',55433)); occupied.listen(1)
+            try:
+                with container_check('relay_partial_startup'): transport.start_all()
+            except Exception as error:
+                if not (isinstance(error,OSError) and error.errno == errno.EADDRINUSE
+                        and getattr(error,'container_predicate',None) == 'relay_listener'):
+                    raise  # Do not replace the actual failure with a new assertion.
+                with container_check('relay_partial_rollback'):
+                    require(not transport.children, 'OWNERSHIP')
+                with container_check('relay_partial_listener_preserved'):
+                    require(occupied.getsockname() == ('127.0.0.1',55433), 'OWNERSHIP')
+            else:
+                with container_check('relay_partial_expected_denial'): require(False, 'OWNERSHIP')
+    finally:
+        # Also stop an unexpectedly successful startup. A refusal stops the
+        # outer cleanup before it can remove a DB beneath an unknown process.
+        transport.close()
+
+
 def run(node, signer, state):
     ci.require_ci(); ci.verify_dependencies()
     require(node.is_absolute() and signer.is_absolute() and node.is_file() and signer.is_file(), 'SOURCE')
@@ -146,20 +177,18 @@ def run(node, signer, state):
             checkpoint('container_'+kind+'_inspect')
         checkpoint('containers'); state[0] = 'relay'
         import pwd
-        require(os.geteuid() == 0, 'OWNERSHIP')
-        accounts = {kind:(pwd.getpwnam('evote_relay_'+kind).pw_uid,pwd.getpwnam('evote_relay_'+kind).pw_gid) for kind in ('ra','voting')}
-        relay_directory = tempfile.TemporaryDirectory(prefix='evote-relay-',dir=os.environ['RUNNER_TEMP'])
-        os.chmod(relay_directory.name,0o700)
+        with container_check('relay_controller'): require(os.geteuid() == 0, 'OWNERSHIP')
+        with container_check('relay_accounts'):
+            accounts = {kind:(pwd.getpwnam('evote_relay_'+kind).pw_uid,pwd.getpwnam('evote_relay_'+kind).pw_gid) for kind in ('ra','voting')}
+        with container_check('relay_journal'):
+            relay_directory = tempfile.TemporaryDirectory(prefix='evote-relay-',dir=os.environ['RUNNER_TEMP'])
+            os.chmod(relay_directory.name,0o700)
         # Occupied Voting listener must roll back the partially started RA relay.
-        with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as occupied:
-            occupied.bind(('127.0.0.1',55433)); occupied.listen(1)
-            refused = RelaySupervisor.hosted(owned,accounts,Path(relay_directory.name)/'partial.jsonl')
-            try: refused.start_all()
-            except Exception as error:
-                require(getattr(error,'container_predicate',None) == 'relay_listener' and not refused.children, 'OWNERSHIP')
-                require(occupied.getsockname() == ('127.0.0.1',55433), 'OWNERSHIP')
-            else: require(False, 'OWNERSHIP')
-        transport = RelaySupervisor.hosted(owned,accounts,Path(relay_directory.name)/'running.jsonl')
+        with container_check('relay_initialization'):
+            transport = RelaySupervisor.hosted(owned,accounts,Path(relay_directory.name)/'partial.jsonl')
+        verify_partial_startup(transport)
+        with container_check('relay_initialization'):
+            transport = RelaySupervisor.hosted(owned,accounts,Path(relay_directory.name)/'running.jsonl')
         transport.start_all()
         for kind in ('ra','voting'): transport.verify(kind)
         checkpoint('relay')

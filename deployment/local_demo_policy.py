@@ -21,7 +21,11 @@ CONTAINER_POLICY_PREDICATES = frozenset({
     'policy_configured_ports','policy_effective_ports','policy_publish_all','policy_persistent_mount','policy_environment',
 })
 TRANSPORT_PREDICATES = frozenset({'relay_endpoint','relay_network','relay_endpoint_changed','relay_reachability',
-    'relay_listener','relay_identity','relay_startup','relay_lease','relay_cleanup'})
+    'relay_listener','relay_identity','relay_startup','relay_lease','relay_cleanup',
+    'relay_hosted_guard','relay_worker_binary','relay_controller','relay_accounts','relay_account_groups',
+    'relay_source_metadata','relay_source_owner','relay_source_world_write','relay_source_group_write',
+    'relay_journal','relay_boot_identity','relay_partial_listener','relay_initialization',
+    'relay_partial_startup','relay_partial_expected_denial','relay_partial_rollback','relay_partial_listener_preserved'})
 
 
 class ReviewRefused(Exception):

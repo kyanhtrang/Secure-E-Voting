@@ -58,40 +58,51 @@ class RelaySupervisor:
     @classmethod
     def hosted(cls, source, accounts, journal):
         from scripts.voting_postgres_ci import require_ci
-        require_ci()
+        with container_check('relay_hosted_guard'): require_ci()
         # The runner's toolcache/venv can be runner-writable. The stdlib-only
         # child uses Ubuntu's fixed root-owned system Python (3.12 on 24.04);
         # backend/tests retain the locked 3.11.9 environment.
-        binary = Path('/usr/bin/python3').resolve(strict=True)
-        verify_binary(binary,hashlib.sha256(binary.read_bytes()).hexdigest())
+        with container_check('relay_worker_binary'):
+            binary = Path('/usr/bin/python3').resolve(strict=True)
+            verify_binary(binary,hashlib.sha256(binary.read_bytes()).hexdigest())
         return cls(source,accounts,journal,binary,hosted=True)
 
     def __init__(self, source, accounts, journal, python, *, hosted):
         import grp
         import pwd
-        require(sys.platform == 'linux' and os.geteuid() == 0 and set(accounts) == {'ra','voting'}, 'OWNERSHIP')
-        require(len({uid for uid,gid in accounts.values()}) == 2 and len({gid for uid,gid in accounts.values()}) == 2, 'OWNERSHIP')
+        with container_check('relay_controller'):
+            require(sys.platform == 'linux' and os.geteuid() == 0 and set(accounts) == {'ra','voting'}, 'OWNERSHIP')
+        with container_check('relay_accounts'):
+            require(len({uid for uid,gid in accounts.values()}) == 2 and len({gid for uid,gid in accounts.values()}) == 2, 'OWNERSHIP')
         for kind,(uid,gid) in accounts.items():
-            entry = pwd.getpwuid(uid)
-            require(uid > 0 and gid > 0 and entry.pw_name == 'evote_relay_'+kind and entry.pw_gid == gid
-                and entry.pw_shell in {'/usr/sbin/nologin','/bin/false'} and entry.pw_dir in {'/nonexistent','/var/empty'}, 'OWNERSHIP')
-            require(not any(g.gr_name in {'docker','sudo','adm'} and (g.gr_gid == gid or entry.pw_name in g.gr_mem) for g in grp.getgrall()), 'OWNERSHIP')
+            with container_check('relay_accounts'):
+                entry = pwd.getpwuid(uid)
+                require(uid > 0 and gid > 0 and entry.pw_name == 'evote_relay_'+kind and entry.pw_gid == gid
+                    and entry.pw_shell in {'/usr/sbin/nologin','/bin/false'} and entry.pw_dir in {'/nonexistent','/var/empty'}, 'OWNERSHIP')
+            with container_check('relay_account_groups'):
+                require(not any(g.gr_name in {'docker','sudo','adm'} and (g.gr_gid == gid or entry.pw_name in g.gr_mem) for g in grp.getgrall()), 'OWNERSHIP')
         # CI checkout is runner-owned, but no relay account may modify it.
         for path in (ROOT,*ROOT.parents,*(ROOT/name for name in ('deployment/local_runtime_relay.py',
                 'deployment/local_runtime_relay_worker.py','deployment/local_runtime_boundary.py','deployment/local_demo_policy.py',
                 'deployment/local_runtime_processes.py','deployment/local_demo_lifecycle.py'))):
-            info = path.stat()
-            require(info.st_uid not in {v[0] for v in accounts.values()} and not info.st_mode & 0o002
-                and not (info.st_gid in {v[1] for v in accounts.values()} and info.st_mode & 0o020), 'SOURCE')
+            with container_check('relay_source_metadata'): info = path.stat()
+            with container_check('relay_source_owner'):
+                require(info.st_uid not in {v[0] for v in accounts.values()}, 'SOURCE')
+            with container_check('relay_source_world_write'):
+                require(not info.st_mode & 0o002, 'SOURCE')
+            with container_check('relay_source_group_write'):
+                require(not (info.st_gid in {v[1] for v in accounts.values()} and info.st_mode & 0o020), 'SOURCE')
         path = Path(journal)
-        require(path.is_absolute() and not path.is_symlink() and path.parent.stat().st_uid == 0
-            and stat.S_IMODE(path.parent.stat().st_mode) == 0o700, 'OWNERSHIP')
-        self.journal = os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600),'w')
+        with container_check('relay_journal'):
+            require(path.is_absolute() and not path.is_symlink() and path.parent.stat().st_uid == 0
+                and stat.S_IMODE(path.parent.stat().st_mode) == 0o700, 'OWNERSHIP')
+            self.journal = os.fdopen(os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600),'w')
         self.source,self.accounts,self.python,self.hosted = source,dict(accounts),Path(python),hosted
         self.plan,self.approval,self.ids = source.plan,source.approval,source.ids
         self.children,self.closed = {},False
         self.lock = threading.RLock(); self.journal_lock = threading.Lock()
-        self.boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        with container_check('relay_boot_identity'):
+            self.boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
 
     def _collect(self, kind):
         if self.hosted:
@@ -244,9 +255,10 @@ class RelaySupervisor:
         self.start_one(kind)  # New live endpoint, reachability, socket and pidfd.
 
     def close(self):
-        self.closed = True; refused = []
-        for kind in reversed(tuple(self.children)):
-            try: self.stop_one(kind)
-            except Exception: refused.append(kind)
-        require(not refused, 'OWNERSHIP')
-        with self.journal_lock: self.journal.close()
+        with container_check('relay_cleanup'):
+            self.closed = True; refused = []
+            for kind in reversed(tuple(self.children)):
+                try: self.stop_one(kind)
+                except Exception: refused.append(kind)
+            require(not refused, 'OWNERSHIP')
+            with self.journal_lock: self.journal.close()
