@@ -20,12 +20,18 @@ CONTAINER_POLICY_PREDICATES = frozenset({
     'policy_privileged','policy_network_mode','policy_pid_namespace','policy_ipc_namespace','policy_autoremove',
     'policy_configured_ports','policy_effective_ports','policy_publish_all','policy_persistent_mount','policy_environment',
 })
+WORKER_BOOT_PREDICATES = frozenset({'relay_worker_import','relay_worker_environment','relay_worker_config',
+    'relay_worker_docker_access','relay_worker_boot','relay_worker_listener','relay_worker_parent',
+    'relay_worker_lease','relay_worker_serve','relay_worker_bootstrap','relay_endpoint'})
+WORKER_BOOT_CATEGORIES = frozenset({'policy_error','permission_error','file_error','import_error','os_error','bootstrap_error'})
 TRANSPORT_PREDICATES = frozenset({'relay_endpoint','relay_network','relay_endpoint_changed','relay_reachability',
     'relay_listener','relay_identity','relay_startup','relay_lease','relay_cleanup',
     'relay_hosted_guard','relay_worker_binary','relay_controller','relay_accounts','relay_account_groups',
     'relay_source_metadata','relay_source_owner','relay_source_world_write','relay_source_group_write',
     'relay_journal','relay_boot_identity','relay_partial_listener','relay_initialization',
-    'relay_partial_startup','relay_partial_expected_denial','relay_partial_rollback','relay_partial_listener_preserved'})
+    'relay_partial_startup','relay_partial_expected_denial','relay_partial_rollback','relay_partial_listener_preserved',
+    'relay_spawn','relay_pidfd','relay_process_observation','relay_fd_transfer','relay_config_pipe',
+    'relay_ready_timeout','relay_ready_eof','relay_ready_frame'}) | WORKER_BOOT_PREDICATES
 
 
 class ReviewRefused(Exception):

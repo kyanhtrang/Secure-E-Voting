@@ -18,7 +18,7 @@ import sys
 import threading
 import time
 
-from deployment.local_demo_policy import ROOT, canonical, database_spec, require
+from deployment.local_demo_policy import ROOT, ReviewRefused, WORKER_BOOT_PREDICATES, WORKER_BOOT_CATEGORIES, canonical, database_spec, require
 from deployment.local_runtime_boundary import container_check, verify_vm
 from deployment.local_runtime_processes import observe, verify_binary, verify_repository
 
@@ -33,6 +33,49 @@ def listener_owned(pid, port, inode):
         fields = line.split()
         if fields[3] == '0A' and fields[1] == '0100007F:'+format(port,'04X') and fields[9] == str(inode): return True
     return False
+
+
+def worker_failure(reply):
+    """Recognize only a bounded refusal; READY never excuses a prior failure."""
+    if type(reply) is not bytes or len(reply) > 65: return None
+    try:
+        fields = reply.decode('ascii').split(' ')
+    except UnicodeError: return None
+    if len(fields) == 4 and fields[:2] == ['REFUSED','relay']:
+        predicate,category = fields[2],fields[3].removesuffix('\n')
+        if predicate in WORKER_BOOT_PREDICATES and category in WORKER_BOOT_CATEGORIES and reply == ('REFUSED relay '+predicate+' '+category+'\n').encode('ascii'):
+            error = ReviewRefused('LIFECYCLE'); error.container_predicate = predicate
+            error.worker_category = category
+            return error
+    return None
+
+
+def accept_ready(reply):
+    """Decode only bounded fixed control frames; never reflect child output."""
+    with container_check('relay_ready_frame'):
+        require(type(reply) is bytes and len(reply) <= 65, 'LIFECYCLE')
+        if reply == b'READY\n': return
+        if reply == b'':
+            with container_check('relay_ready_eof'): require(False, 'LIFECYCLE')
+        failure = worker_failure(reply)
+        if failure is not None: raise failure
+        require(False, 'LIFECYCLE')
+
+
+def send_config(process, config, response):
+    with container_check('relay_config_pipe'):
+        try:
+            process.stdin.write(canonical(config)+b'\n'); process.stdin.flush(); process.stdin.close()
+        except OSError:
+            try: process.stdin.close()
+            except OSError: pass
+            # Early worker guards can refuse before reading stdin. Preserve
+            # their fixed refusal instead of losing it to a BrokenPipe race.
+            try: reply = response.get(timeout=1)
+            except queue.Empty: reply = None
+            failure = worker_failure(reply)
+            if failure is not None: raise failure
+            raise  # A READY/unknown/missing frame cannot turn a write error into success.
 
 
 @dataclass
@@ -178,36 +221,42 @@ class RelaySupervisor:
             require(not self.closed and kind in {'ra','voting'} and kind not in self.children, 'LIFECYCLE')
             endpoint = self._collect(kind).validate()
             require(endpoint.kind == kind, 'IDENTITY'); self._reachable(endpoint)
-            listener = socket.socket(socket.AF_INET,socket.SOCK_STREAM)
+            with container_check('relay_listener'):
+                listener = socket.socket(socket.AF_INET,socket.SOCK_STREAM)
             parent = control = process = pidfd = None
             try:
                 with container_check('relay_listener'):
                     listener.setsockopt(socket.SOL_SOCKET,socket.SO_REUSEADDR,1)
                     listener.bind(('127.0.0.1',database_spec(self.plan,kind)['port'])); listener.listen(32)
                     inode = os.fstat(listener.fileno()).st_ino
-                parent,control = socket.socketpair()
-                uid,gid = self.accounts[kind]
-                process = subprocess.Popen([str(self.python),'-I','-S',str(ROOT/'deployment/local_runtime_relay_worker.py'),
-                    str(listener.fileno()),str(control.fileno())],cwd=ROOT,
-                    env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','PYTHONUNBUFFERED':'1'},
-                    user=uid,group=gid,extra_groups=[],umask=0o077,start_new_session=True,
-                    pass_fds=(listener.fileno(),control.fileno()),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
-                pidfd = os.pidfd_open(process.pid)
-                ref = observe(self.plan['identifiers']['profile'],'relay_'+kind,process.pid)
-                require(ref.uid == uid and ref.boot_id == self.boot and process.poll() is None, 'OWNERSHIP')
+                with container_check('relay_spawn'):
+                    parent,control = socket.socketpair()
+                    uid,gid = self.accounts[kind]
+                    process = subprocess.Popen([str(self.python),'-I','-S',str(ROOT/'deployment/local_runtime_relay_worker.py'),
+                        str(listener.fileno()),str(control.fileno())],cwd=ROOT,
+                        env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','PYTHONUNBUFFERED':'1'},
+                        user=uid,group=gid,extra_groups=[],umask=0o077,start_new_session=True,
+                        pass_fds=(listener.fileno(),control.fileno()),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+                with container_check('relay_pidfd'): pidfd = os.pidfd_open(process.pid)
+                with container_check('relay_process_observation'):
+                    ref = observe(self.plan['identifiers']['profile'],'relay_'+kind,process.pid)
+                    require(ref.uid == uid and ref.boot_id == self.boot and process.poll() is None, 'OWNERSHIP')
                 child = Child(process,pidfd,ref,endpoint,inode,parent)
-                self.children[kind] = child; self._record('started',child)
-                control.close(); listener.close()
-                child.thread = threading.Thread(target=self._broker,args=(kind,child),daemon=True); child.thread.start()
+                self.children[kind] = child
+                with container_check('relay_journal'): self._record('started',child)
+                with container_check('relay_fd_transfer'): control.close(); listener.close()
+                with container_check('relay_lease'):
+                    child.thread = threading.Thread(target=self._broker,args=(kind,child),daemon=True); child.thread.start()
                 config = dict(profile=self.plan['identifiers']['profile'],kind=kind,endpoint=vars(endpoint),
                     parent_pid=os.getpid(),parent_uid=os.geteuid(),boot=self.boot,inode=inode)
-                process.stdin.write(canonical(config)+b'\n'); process.stdin.flush(); process.stdin.close()
                 response = queue.Queue(maxsize=1)
                 def read_ready():
                     try: response.put(process.stdout.readline(65))
                     except Exception: response.put(b'')
                 threading.Thread(target=read_ready,daemon=True).start()
-                require(response.get(timeout=30) == b'READY\n', 'LIFECYCLE')
+                send_config(process,config,response)
+                with container_check('relay_ready_timeout'): reply = response.get(timeout=30)
+                accept_ready(reply)
                 self._identity(kind,child,ready=False); child.ready = True; self._record('ready',child)
             except BaseException:
                 listener.close()

@@ -35,7 +35,7 @@ from backend.ra.credential_signer import LocalCIRCLSigner
 from backend.ra.postgres_credential_store import PostgreSQLCredentialStore
 from backend.ra.demo_session_service import DemoSessionService
 from crypto_interop.gate import Peer, make_manifest, signed_bundle
-from deployment.local_demo_policy import ROLE_DATABASE, SERVICES, database_spec, fingerprint, labels, new_plan, require
+from deployment.local_demo_policy import ROLE_DATABASE, SERVICES, WORKER_BOOT_CATEGORIES, database_spec, fingerprint, labels, new_plan, require
 from deployment.local_runtime_apps import key_ids, public_keyset, ra_app
 from deployment.local_runtime_boundary import OwnedContainers, PG_COMMAND, CONTAINER_PREDICATES, container_check
 from deployment.local_runtime_custody import _materials, service_package
@@ -58,7 +58,9 @@ def failure(state, error):
     if stage in CONTAINER_CHECKPOINTS | {'relay','restart','cleanup'}:
         predicate = getattr(error,'container_predicate',None)
         predicate = predicate if isinstance(predicate,str) and predicate in CONTAINER_PREDICATES else 'unavailable'
-        return f'FAIL guarded_local_runtime stage={stage} predicate={predicate} category={category}'
+        worker = getattr(error,'worker_category',None)
+        suffix = ' worker_category='+worker if isinstance(worker,str) and worker in WORKER_BOOT_CATEGORIES else ''
+        return f'FAIL guarded_local_runtime stage={stage} predicate={predicate} category={category}'+suffix
     sqlstate = getattr(error,'sqlstate',None)
     sqlstate = sqlstate if sqlstate in {'42501','28P01','3D000','23505','P4101','P4103'} else 'unavailable'
     return f'FAIL guarded_local_runtime stage={stage} category={category} sqlstate={sqlstate}'
