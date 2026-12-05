@@ -151,8 +151,26 @@
       "verifiers": []
     }
   },
-  "source_digest": "4812e38f0975769f42a901e93e46d6a208a7be152f7f38fe1eefcd2f50fbb5b6",
-  "version": 1,
+  "source_digest": "f44b658bdf38f59a9d19a2f098230da0f6510114076257d5c3a8879787bd60a8",
+  "transport": {
+    "docker_published_ports": false,
+    "kind": "owned-loopback-relay-v1",
+    "relays": {
+      "ra": {
+        "bind": "127.0.0.1",
+        "port": 55432,
+        "target": "live-owned-internal-ip",
+        "target_port": 5432
+      },
+      "voting": {
+        "bind": "127.0.0.1",
+        "port": 55433,
+        "target": "live-owned-internal-ip",
+        "target_port": 5432
+      }
+    }
+  },
+  "version": 2,
   "vm_requirements": {
     "docker_socket_to_apps": false,
     "host_database_forwarding": false,

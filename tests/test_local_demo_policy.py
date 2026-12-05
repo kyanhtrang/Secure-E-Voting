@@ -70,11 +70,11 @@ def test_service_key_and_role_boundaries_are_explicit(service):
 
 def observation(plan,kind='ra'):
     spec=plan['databases'][kind]
-    ports={'5432/tcp':[dict(HostIp='127.0.0.1',HostPort=str(spec['port']))]}
+    ports={}
     return dict(Id='a'*64 if kind=='ra' else 'b'*64,Name='/'+spec['container'],
         Config=dict(Image=plan['postgres_image'],Labels=policy.labels(plan,kind),Env=[
             'POSTGRES_PASSWORD_FILE=/run/evote-secrets/bootstrap-password','POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 --auth-local=peer']),
-        HostConfig=dict(Privileged=False,NetworkMode=plan['network'],PidMode='',IpcMode='private',AutoRemove=False,PortBindings=ports),
+        HostConfig=dict(Privileged=False,NetworkMode=plan['network'],PidMode='',IpcMode='private',AutoRemove=False,PublishAllPorts=False,PortBindings=ports),
         NetworkSettings=dict(Ports=deepcopy(ports)),Mounts=[dict(Type='volume',Name=spec['volume'],Destination='/var/lib/postgresql',RW=True)])
 
 
@@ -88,7 +88,7 @@ def test_owned_container_observation_refuses_unrelated_unsafe_or_secret_bearing_
     elif mutation=='network':observed['HostConfig']['NetworkMode']='host'
     elif mutation=='privileged':observed['HostConfig']['Privileged']=True
     elif mutation=='autoremove':observed['HostConfig']['AutoRemove']=True
-    elif mutation=='port':observed['HostConfig']['PortBindings']['5432/tcp'][0]['HostIp']='0.0.0.0'
+    elif mutation=='port':observed['HostConfig']['PortBindings']={'5432/tcp':[dict(HostIp='0.0.0.0',HostPort='55432')]}
     elif mutation=='bind_mount':observed['Mounts'][0]['Type']='bind'
     elif mutation=='extra_mount':observed['Mounts'].append(dict(Type='bind',Source='user-directory',Destination='/data'))
     else:observed['Config']['Env'].append('POSTGRES_PASSWORD=SECRET_CANARY')

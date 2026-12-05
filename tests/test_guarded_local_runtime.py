@@ -321,7 +321,7 @@ def test_raw_docker_collector_retains_all_mounts_env_overrides_and_image_identit
     if mutation == 'extra_environment': actual['Config']['Env'].append('POSTGRES_PASSWORD=SYNTHETIC_CANARY')
     if mutation == 'extra_mount': actual['Mounts'].append({'Type':'bind','Destination':'/var/run/docker.sock'})
     if mutation == 'mutable_image': actual['Image'] = 'sha256:'+'d'*64
-    if mutation == 'lan': actual['HostConfig']['PortBindings']['5432/tcp'][0]['HostIp'] = '0.0.0.0'
+    if mutation == 'lan': actual['HostConfig']['PortBindings'] = {'5432/tcp':[dict(HostIp='0.0.0.0',HostPort='55432')]}
     if mutation == 'unowned_volume': volume['Options'] = {'device':'host-share'}
     if mutation == 'unsafe_logs': actual['Config']['Cmd'] = ['postgres','-c','log_statement=all']
     if mutation == 'extra_network': actual['NetworkSettings']['Networks']['host'] = {}

@@ -1,5 +1,13 @@
 # Phase 11B.1 — guarded local runtime review
 
+The transport is superseded by the [owned loopback relay correction](37-guarded-runtime-loopback-relay.md).
+Internal containers now have **no published ports**. The reviewed runtime public
+contract additionally requires `relay_accounts` with exactly `ra` and `voting`,
+each `[uid,gid]` for distinct non-root `evote_relay_ra` / `evote_relay_voting`
+accounts, distinct from all application UID/GIDs. Database actions explicitly
+approve/start supervised relays, and stop them after applications in `finally`.
+The old Docker port-publication readiness assumption is no longer valid.
+
 Branch: `feat/guarded-local-runtime`; inspected base: `bd15d7d`.
 
 **Code implemented; local VM deployment NOT RUN.** No VM, Docker daemon,

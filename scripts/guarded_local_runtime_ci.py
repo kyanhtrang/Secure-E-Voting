@@ -9,6 +9,9 @@ from contextlib import ExitStack
 from datetime import timedelta
 import hashlib
 import logging
+import os
+import socket
+import tempfile
 from pathlib import Path
 import secrets
 import sys
@@ -38,19 +41,20 @@ from deployment.local_runtime_custody import _materials, service_package
 from deployment.local_runtime_database import IDENTITY_SQL, connection_factory
 from deployment.local_runtime_migrations import migrate
 from deployment.local_runtime_setup import bootstrap, install_operators
+from deployment.local_runtime_relay import RelaySupervisor
 from deployment.local_runtime_voters import install
 from scripts import voting_postgres_ci as ci
 from scripts.local_demo_runtime import bind_election
 
 CONTAINER_CHECKPOINTS = frozenset({'container_image','container_network','container_ra_created','container_ra_secret',
     'container_voting_created','container_voting_secret','container_ra_inspect','container_voting_inspect','containers'})
-STAGES = {'preflight','bootstrap','migrations','voters','runtime_acl','authentication','issuance','restart','denials','cleanup'} | CONTAINER_CHECKPOINTS
+STAGES = {'relay','preflight','bootstrap','migrations','voters','runtime_acl','authentication','issuance','restart','denials','cleanup'} | CONTAINER_CHECKPOINTS
 
 
 def failure(state, error):
     stage = state[0] if isinstance(state[0],str) and state[0] in STAGES else 'preflight'
     category = 'database_error' if isinstance(error,psycopg.Error) else 'assertion_error'
-    if stage in CONTAINER_CHECKPOINTS:
+    if stage in CONTAINER_CHECKPOINTS | {'relay','restart','cleanup'}:
         predicate = getattr(error,'container_predicate',None)
         predicate = predicate if isinstance(predicate,str) and predicate in CONTAINER_PREDICATES else 'unavailable'
         return f'FAIL guarded_local_runtime stage={stage} predicate={predicate} category={category}'
@@ -66,10 +70,11 @@ class HostedApproval:
         ci.require_ci(); require(fingerprint(plan) == self.digest, 'IDENTITY')
 
 
-def raw_connect(plan,kind,login,password,*,maintenance=False):
-    ci.require_ci()
+def raw_connect(plan,kind,login,password,*,transport,maintenance=False):
+    ci.require_ci(); transport.verify(kind)
     spec = database_spec(plan,kind)
-    require(login in {r for r,k in ROLE_DATABASE.items() if k == kind}|{kind+'_migrator_login','postgres','ra_service_login'}, 'ROLE')
+    require(login in {r for r,k in ROLE_DATABASE.items() if k == kind}|{kind+'_migrator_login','postgres'}
+        |({'ra_service_login'} if kind == 'ra' else set()), 'ROLE')
     require(not maintenance or login == 'postgres', 'ROLE')
     conn = psycopg.connect(host='127.0.0.1',hostaddr='127.0.0.1',port=spec['port'],
         dbname='postgres' if maintenance else spec['name'],user=login,password=password.get_secret_value(),
@@ -89,7 +94,7 @@ def run(node, signer, state):
     ci.require_ci(); ci.verify_dependencies()
     require(node.is_absolute() and signer.is_absolute() and node.is_file() and signer.is_file(), 'SOURCE')
     plan = new_plan(); approval = HostedApproval(plan)
-    ids,volumes = {},[]; network_created = False
+    ids,volumes = {},[]; network_created = False; transport = relay_directory = None
     passwords = {r:SecretStr(secrets.token_urlsafe(48)) for r in ROLE_DATABASE}
     passwords.update({r:SecretStr(secrets.token_urlsafe(48)) for r in ('ra_migrator_login','voting_migrator_login','ra_service_login')})
     boot = {kind:SecretStr(secrets.token_urlsafe(48)) for kind in ('ra','voting')}
@@ -98,8 +103,8 @@ def run(node, signer, state):
         print('PASS guarded_local_runtime checkpoint='+stage,flush=True)
     def setup(kind):
         def connect():
-            owned.verify_container(kind)
-            return raw_connect(plan,kind,kind+'_migrator_login',passwords[kind+'_migrator_login'])
+            transport.verify(kind)
+            return raw_connect(plan,kind,kind+'_migrator_login',passwords[kind+'_migrator_login'],transport=transport)
         return connect
     try:
         state[0] = 'container_image'
@@ -120,7 +125,7 @@ def run(node, signer, state):
                 ci.docker('volume','create',*label_args,spec['volume']); volumes.append(kind)
             with container_check('container_start'):
                 ids[kind] = ci.docker('run','--detach','--name',spec['container'],*label_args,'--network',plan['network'],
-                    '--publish','127.0.0.1:'+str(spec['port'])+':5432','--mount','type=volume,src='+spec['volume']+',dst=/var/lib/postgresql',
+                    '--mount','type=volume,src='+spec['volume']+',dst=/var/lib/postgresql',
                     '--tmpfs','/run/evote-secrets:rw,noexec,nosuid,nodev,mode=0755',
                     '--env','POSTGRES_PASSWORD_FILE=/run/evote-secrets/bootstrap-password',
                     '--env','POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 --auth-local=peer',
@@ -139,38 +144,56 @@ def run(node, signer, state):
             state[0] = 'container_'+kind+'_inspect'
             owned.verify_container(kind)
             checkpoint('container_'+kind+'_inspect')
-        checkpoint('containers')
+        checkpoint('containers'); state[0] = 'relay'
+        import pwd
+        require(os.geteuid() == 0, 'OWNERSHIP')
+        accounts = {kind:(pwd.getpwnam('evote_relay_'+kind).pw_uid,pwd.getpwnam('evote_relay_'+kind).pw_gid) for kind in ('ra','voting')}
+        relay_directory = tempfile.TemporaryDirectory(prefix='evote-relay-',dir=os.environ['RUNNER_TEMP'])
+        os.chmod(relay_directory.name,0o700)
+        # Occupied Voting listener must roll back the partially started RA relay.
+        with socket.socket(socket.AF_INET,socket.SOCK_STREAM) as occupied:
+            occupied.bind(('127.0.0.1',55433)); occupied.listen(1)
+            refused = RelaySupervisor.hosted(owned,accounts,Path(relay_directory.name)/'partial.jsonl')
+            try: refused.start_all()
+            except Exception as error:
+                require(getattr(error,'container_predicate',None) == 'relay_listener' and not refused.children, 'OWNERSHIP')
+                require(occupied.getsockname() == ('127.0.0.1',55433), 'OWNERSHIP')
+            else: require(False, 'OWNERSHIP')
+        transport = RelaySupervisor.hosted(owned,accounts,Path(relay_directory.name)/'running.jsonl')
+        transport.start_all()
+        for kind in ('ra','voting'): transport.verify(kind)
+        checkpoint('relay')
         state[0] = 'bootstrap'
         for kind in ('ra','voting'):
             for attempt in range(90):
                 try:
-                    with raw_connect(plan,kind,'postgres',boot[kind],maintenance=True): pass
+                    with raw_connect(plan,kind,'postgres',boot[kind],transport=transport,maintenance=True): pass
                     break
                 except psycopg.OperationalError:
                     require(attempt < 89,'LIFECYCLE'); time.sleep(0.5)
-            bootstrap(plan,approval,kind,lambda kind=kind:raw_connect(plan,kind,'postgres',boot[kind],maintenance=True),
-                {r:p for r,p in passwords.items() if r.startswith(kind+'_')},boundary=lambda kind=kind:owned.verify_container(kind),
+            bootstrap(plan,approval,kind,lambda kind=kind:raw_connect(plan,kind,'postgres',boot[kind],transport=transport,maintenance=True),
+                {r:p for r,p in passwords.items() if r.startswith(kind+'_')},boundary=lambda kind=kind:transport.verify(kind),
                 confirmation='BOOTSTRAP FRESH DEMO '+fingerprint(plan))
-            with raw_connect(plan,kind,'postgres',boot[kind]) as conn:
+            with raw_connect(plan,kind,'postgres',boot[kind],transport=transport) as conn:
                 conn.execute('REVOKE ALL ON SCHEMA public FROM PUBLIC')
                 conn.execute('CREATE SCHEMA '+kind+' AUTHORIZATION '+kind+'_owner')
         checkpoint('bootstrap'); state[0] = 'migrations'
         for kind in ('ra','voting'):
-            migrate(plan,approval,kind,setup(kind),boundary=lambda kind=kind:owned.verify_container(kind),
+            migrate(plan,approval,kind,setup(kind),boundary=lambda kind=kind:transport.verify(kind),
                 confirmation='MIGRATE OWNED DEMO '+fingerprint(plan))
         checkpoint('migrations'); state[0] = 'voters'
-        identities = install(plan,approval,setup('ra'),boundary=lambda:owned.verify_container('ra'),
+        identities = install(plan,approval,setup('ra'),boundary=lambda:transport.verify('ra'),
             confirmation='INSTALL TWO SYNTHETIC VOTERS '+fingerprint(plan))
-        require(identities == install(plan,approval,setup('ra'),boundary=lambda:owned.verify_container('ra'),
+        require(identities == install(plan,approval,setup('ra'),boundary=lambda:transport.verify('ra'),
             confirmation='INSTALL TWO SYNTHETIC VOTERS '+fingerprint(plan)))
-        install_operators(plan,approval,setup('voting'),boundary=lambda:owned.verify_container('voting'),
+        install_operators(plan,approval,setup('voting'),boundary=lambda:transport.verify('voting'),
             confirmation='ENROLL SYNTHETIC ADMIN TALLY PUBLISHER '+fingerprint(plan))
         checkpoint('voters'); state[0] = 'runtime_acl'
         factories = {}
         for service,spec in SERVICES.items():
             for login in spec['roles']:
                 kind = ROLE_DATABASE[login]
-                factories[login] = connection_factory(plan,service,login,passwords[login],boundary=lambda kind=kind:owned.verify_container(kind))
+                factories[login] = connection_factory(plan,service,login,passwords[login],boundary=lambda kind=kind:transport.verify(kind))
                 with factories[login](): pass
         checkpoint('runtime_acl')
         credentials = {name:SecretStr(secrets.token_urlsafe(32)) for name in ('admin','tally','voter_a','voter_b')}
@@ -248,15 +271,53 @@ def run(node, signer, state):
                     factories,native,bundle),base_url='http://127.0.0.1',client=('127.0.0.1',44001)))
                 recovered = restarted.post('/api/v1/ra/credentials/issue',json=request,headers=headers)
                 require(recovered.status_code == 200 and recovered.json()['blind_sig'] == response.json()['blind_sig'], 'IDENTITY')
+                original_request = dict(request)
                 request['request_id'] = str(uuid4())
                 require(client.post('/api/v1/ra/credentials/issue',json=request,headers=headers).status_code == 409,'IDENTITY')
             checkpoint('issuance'); state[0] = 'restart'
-            install(plan,approval,setup('ra'),boundary=lambda:owned.verify_container('ra'),confirmation='INSTALL TWO SYNTHETIC VOTERS '+fingerprint(plan))
+            old_endpoint = transport.children['ra'].endpoint
+            # Restart only the exact CI-owned container; preserve its named data volume.
+            ci.docker('restart',ids['ra'])
+            ci.docker('exec','--interactive',ids['ra'],'/bin/sh','-ec',
+                'umask 077; cat > /run/evote-secrets/bootstrap-password.tmp; chown postgres:postgres /run/evote-secrets/bootstrap-password.tmp; mv /run/evote-secrets/bootstrap-password.tmp /run/evote-secrets/bootstrap-password',
+                input_text=boot['ra'].get_secret_value())
+            try: transport.verify('ra')
+            except Exception as error: require(getattr(error,'container_predicate',None) == 'relay_endpoint_changed', 'IDENTITY')
+            else: require(False, 'IDENTITY')
+            transport.restart('ra')
+            require(transport.children['ra'].endpoint != old_endpoint, 'IDENTITY')
+            # Simulated worker crash targets only a verified pidfd, never an arbitrary PID.
+            import signal
+            child = transport.children['voting']; transport.verify('voting')
+            signal.pidfd_send_signal(child.pidfd,signal.SIGKILL); child.process.wait(timeout=20)
+            try: transport.verify('voting')
+            except Exception as error: require(getattr(error,'container_predicate',None) == 'relay_identity', 'IDENTITY')
+            else: require(False, 'IDENTITY')
+            transport.restart('voting')
+            install(plan,approval,setup('ra'),boundary=lambda:transport.verify('ra'),confirmation='INSTALL TWO SYNTHETIC VOTERS '+fingerprint(plan))
             with setup('ra')() as conn:
                 conn.execute('SET LOCAL ROLE ra_owner')
                 require(conn.execute('SELECT count(*) FROM ra.blind_issuances').fetchone() == (2,),'IDENTITY')
                 require(conn.execute('SELECT count(*) FROM ra.credential_reservations').fetchone() == (2,),'IDENTITY')
+            # Durable exact-request recovery still works after actual DB/relay restarts.
+            recovered = clients[1].post('/api/v1/ra/credentials/issue',json=original_request,headers={'Authorization':'Bearer '+tokens[1]})
+            require(recovered.status_code == 200 and recovered.json()['blind_sig'] == response.json()['blind_sig'], 'IDENTITY')
             checkpoint('restart'); state[0] = 'denials'
+            for kind,other in (('ra','voting'),('voting','ra')):
+                try:
+                    with raw_connect(plan,kind,kind+'_migrator_login',passwords[other+'_migrator_login'],transport=transport): pass
+                except psycopg.Error as error: require(error.sqlstate in {'28P01','28000'}, 'ROLE')
+                else: require(False, 'ROLE')
+                # Correct password cannot turn one relay into access to the
+                # other cluster. The wrong generated DB does not exist here.
+                transport.verify(kind)
+                try:
+                    with psycopg.connect(host='127.0.0.1',hostaddr='127.0.0.1',port=database_spec(plan,kind)['port'],
+                        dbname=database_spec(plan,other)['name'],user=kind+'_migrator_login',
+                        password=passwords[kind+'_migrator_login'].get_secret_value(),service='',passfile='/dev/null',
+                        sslmode='disable',connect_timeout=2): pass
+                except psycopg.Error as error: require(error.sqlstate == '3D000', 'ROLE')
+                else: require(False, 'ROLE')
             for login,factory in factories.items():
                 kind = ROLE_DATABASE[login]
                 try:
@@ -280,6 +341,8 @@ def run(node, signer, state):
     finally:
         failed_stage = state[0] if sys.exc_info()[0] is not None else None
         state[0] = 'cleanup'
+        if transport is not None: transport.close()
+        if relay_directory is not None: relay_directory.cleanup()
         # CI-only removal. Never called by local_runtime.py. Refuse every resource
         # whose creation ID, immutable image or exact labels no longer match.
         for kind,identifier in reversed(tuple(ids.items())):

@@ -18,8 +18,10 @@ CONTAINER_POLICY_PREDICATES = frozenset({
     'policy_kind','policy_created_id','policy_database_spec','policy_observation','policy_network_name',
     'policy_container_id','policy_container_name','policy_image_reference','policy_labels',
     'policy_privileged','policy_network_mode','policy_pid_namespace','policy_ipc_namespace','policy_autoremove',
-    'policy_configured_ports','policy_effective_ports','policy_persistent_mount','policy_environment',
+    'policy_configured_ports','policy_effective_ports','policy_publish_all','policy_persistent_mount','policy_environment',
 })
+TRANSPORT_PREDICATES = frozenset({'relay_endpoint','relay_network','relay_endpoint_changed','relay_reachability',
+    'relay_listener','relay_identity','relay_startup','relay_lease','relay_cleanup'})
 
 
 class ReviewRefused(Exception):
@@ -80,6 +82,7 @@ SOURCE_FILES = (
     'deployment/local_runtime_custody.py','deployment/local_runtime_processes.py','deployment/local_runtime_apps.py',
     'deployment/local_runtime_worker.py','deployment/local_runtime_migrations.py','deployment/local_migrations/env.py',
     'deployment/local_runtime_setup.py','deployment/local_runtime_containers.py','scripts/local_demo_runtime.py','scripts/guarded_local_runtime_ci.py',
+    'deployment/local_runtime_relay.py','deployment/local_runtime_relay_worker.py',
     '.github/workflows/guarded-local-runtime.yml')
 MIGRATION_FOLDERS = ('ra','admin_ra','voting','admin_voting','tally','board')
 
@@ -133,10 +136,13 @@ def build_plan(identifiers, root=ROOT):
     databases = {kind:dict(name=kind+'_demo_local_'+suffix,owner=kind+'_owner',host='127.0.0.1',
         port=55432+index,container='evote-local-'+suffix+'-'+kind,volume='evote-local-'+suffix+'-'+kind+'-data',
         marker='secure-evoting-local-disposable:'+identifiers[kind+'_marker']) for index,kind in enumerate(('ra','voting'))}
-    return dict(version=1,purpose='synthetic-only',mode='review-only',execution_ready=False,reviewed_base=BASE,
+    return dict(version=2,purpose='synthetic-only',mode='review-only',execution_ready=False,reviewed_base=BASE,
         source_digest=source_fingerprint(root),identifiers=dict(identifiers),
         platform='windows11-dedicated-ubuntu24.04-vm',postgres_image=postgres_image(root),databases=databases,
         network='evote-local-'+suffix,vm_requirements=dict(host_shares=False,host_database_forwarding=False,docker_socket_to_apps=False),
+        transport=dict(kind='owned-loopback-relay-v1',docker_published_ports=False,
+            relays={kind:dict(bind='127.0.0.1',port=databases[kind]['port'],target='live-owned-internal-ip',target_port=5432)
+                for kind in ('ra','voting')}),
         services=json.loads(canonical(SERVICES)),database_storage='owned-named-volume-preserve-on-stop',
         web_targets=dict(web_admin=dict(admin='http://127.0.0.1:8002',tally='http://127.0.0.1:8005',
             publisher='http://127.0.0.1:8007',board='http://127.0.0.1:8006'),
@@ -228,10 +234,11 @@ def validate_container(plan, kind, created_id, observed):
     with container_policy_check('policy_autoremove'):
         require(host['AutoRemove'] is False,'OWNERSHIP')
     with container_policy_check('policy_configured_ports'):
-        expected = {'5432/tcp':[{'HostIp':'127.0.0.1','HostPort':str(spec['port'])}]}
-        require(host['PortBindings'] == expected,'OWNERSHIP')
+        require(host['PortBindings'] in (None,{}),'OWNERSHIP')
     with container_policy_check('policy_effective_ports'):
-        require(observed['NetworkSettings']['Ports'] == expected,'OWNERSHIP')
+        require(observed['NetworkSettings']['Ports'] in ({},{'5432/tcp':None}),'OWNERSHIP')
+    with container_policy_check('policy_publish_all'):
+        require(host['PublishAllPorts'] is False,'OWNERSHIP')
     with container_policy_check('policy_persistent_mount'):
         # DB storage survives stop. No bind mounts/Windows paths/Docker socket.
         require(observed['Mounts'] == [dict(Type='volume',Name=spec['volume'],Destination='/var/lib/postgresql',RW=True)],'OWNERSHIP')

@@ -26,11 +26,12 @@ from deployment.local_runtime_custody import Custody, service_package
 from deployment.local_runtime_database import IDENTITY_SQL
 from deployment.local_runtime_migrations import migrate, setup_identity
 from deployment.local_runtime_processes import Supervisor
+from deployment.local_runtime_relay import RelaySupervisor
 from deployment.local_runtime_voters import install
 from deployment.local_runtime_setup import bootstrap, install_operators
 from scripts.local_demo_preflight import PublicArgumentParser, load_public_plan
 
-FIELDS = {'approval','containers','accounts','custody_directory','registry_directory','tally_evidence','publisher_evidence',
+FIELDS = {'approval','containers','accounts','relay_accounts','custody_directory','registry_directory','tally_evidence','publisher_evidence',
           'python','python_digest','node','node_digest','signer','signer_digest'}
 
 
@@ -48,6 +49,12 @@ def contract(path, plan):
     require(set(value['containers']) == {'ra','voting'}, 'OWNERSHIP')
     for account in value['accounts'].values():
         require(type(account) is list and len(account) == 2 and all(type(v) is int and v > 0 for v in account), 'OWNERSHIP')
+    require(type(value['relay_accounts']) is dict and set(value['relay_accounts']) == {'ra','voting'}, 'OWNERSHIP')
+    for account in value['relay_accounts'].values():
+        require(type(account) is list and len(account) == 2 and all(type(v) is int and v > 0 for v in account), 'OWNERSHIP')
+    require(len({v[0] for v in value['relay_accounts'].values()}) == 2
+        and not {v[0] for v in value['relay_accounts'].values()} & {v[0] for v in value['accounts'].values()}
+        and not {v[1] for v in value['relay_accounts'].values()} & {v[1] for v in value['accounts'].values()}, 'OWNERSHIP')
     for name in ('custody_directory','registry_directory','tally_evidence','publisher_evidence','python','node','signer'):
         require(type(value[name]) is str and Path(value[name]).is_absolute(), 'CONFIG')
     return value,approval
@@ -186,7 +193,7 @@ def main(argv=None):
         'migrate-ra','migrate-voting','install-voters','install-operators','bootstrap-ra','bootstrap-voting','run'))
     parser.add_argument('--public-plan',required=True,type=Path)
     parser.add_argument('--public-runtime',required=True,type=Path)
-    control_fd = None
+    control_fd = transport = None
     try:
         args = parser.parse_args(argv); safe_environment()
         plan = load_public_plan(args.public_plan); config,approval = contract(args.public_runtime,plan)
@@ -233,12 +240,18 @@ def main(argv=None):
             for name in ('tcp','tcp6'):
                 for line in Path('/proc/net/'+name).read_text().splitlines()[1:]:
                     fields = line.split()
-                    require(fields[3] != '0A' or int(fields[1].split(':')[1],16) not in {s['port'] for s in SERVICES.values()}, 'LIFECYCLE')
+                    require(fields[3] != '0A' or int(fields[1].split(':')[1],16) not in
+                        ({s['port'] for s in SERVICES.values()}|{55432,55433}), 'LIFECYCLE')
             payload = Custody(config['custody_directory'],plan,approval).load(SecretStr(prompt('Custody passphrase: ')))
             transition(containers,action,{kind:SecretStr(payload['setup'][kind+'_bootstrap']) for kind in ('ra','voting')},confirmation=confirmation)
             print('PRESERVED owned containers/volumes/keys/evidence'); return 0
         for kind in ('ra','voting'): containers.verify(kind)
         if args.action == 'inspect': print('LIVE_GUEST_AND_CONTAINERS_VALIDATED; host controls require independent review'); return 0
+        confirm('START OWNED DATABASE RELAYS',plan)
+        transport = RelaySupervisor.local(containers,config['relay_accounts'],
+            Path(config['registry_directory'])/('relays-'+uuid4().hex+'.jsonl'),config['python'],config['python_digest'])
+        transport.start_all()
+        containers = transport  # All SQL and application broker checks include the live relay lease.
         if args.action.startswith('bootstrap-'):
             from deployment.local_demo_policy import ROLE_DATABASE
             import secrets
@@ -255,6 +268,7 @@ def main(argv=None):
                     password=bootstrap_password.get_secret_value(),service='',passfile='/dev/null',sslmode='disable',
                     connect_timeout=5,autocommit=True,options='-c statement_timeout=30000 -c lock_timeout=3000')
             bootstrap(plan,approval,kind,maintenance,credentials,boundary=lambda:containers.verify(kind),confirmation=confirmation)
+            containers.verify(kind)
             conn = psycopg.connect(host='127.0.0.1',hostaddr='127.0.0.1',port=spec['port'],dbname=spec['name'],user='postgres',
                 password=bootstrap_password.get_secret_value(),service='',passfile='/dev/null',sslmode='disable',connect_timeout=5,
                 options='-c statement_timeout=30000 -c lock_timeout=3000')
@@ -291,7 +305,12 @@ def main(argv=None):
         code = error.code if isinstance(error,ReviewRefused) else 'CONFIG'
         print('REFUSED local_runtime code='+code,file=sys.stderr); return 2
     finally:
-        if control_fd is not None: os.close(control_fd)
+        try:
+            if transport is not None: transport.close()
+        except BaseException:
+            print('REFUSED local_runtime code=OWNERSHIP',file=sys.stderr); return 2
+        finally:
+            if control_fd is not None: os.close(control_fd)
 
 
 if __name__ == '__main__': raise SystemExit(main())

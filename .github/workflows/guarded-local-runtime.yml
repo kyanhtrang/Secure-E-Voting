@@ -8,7 +8,7 @@ permissions:
 jobs:
   guarded-local-runtime:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 45
     env:
       PYTHONUTF8: "1"
       PIP_DISABLE_PIP_VERSION_CHECK: "1"
@@ -55,9 +55,26 @@ jobs:
           go mod verify
           go test -count=1 ./...
           go build -o "$RUNNER_TEMP/guarded-runtime-signer" ./cmd/ra-credential-signer
+      - name: Locked frontend, build and existing synthetic browser regressions
+        run: |
+          npm --prefix frontend ci --ignore-scripts
+          npm --prefix frontend test
+          npm --prefix frontend run build
+          cd frontend
+          npx --no-install playwright install --with-deps chromium
+          npm run test:browser
+          npm run test:voting-browser
+          npm run test:admin-browser
+          npm run test:tally-browser
+          npm run test:board-browser
+      - name: Dedicated credential-free relay identities
+        run: |
+          sudo -n useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin evote_relay_ra
+          sudo -n useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin evote_relay_voting
       - name: Real isolated PostgreSQL local-adapter contracts (not VM deployment)
         run: |
-          "$EVOTE_TEST_PYTHON" scripts/guarded_local_runtime_ci.py \
+          sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_TEMP \
+            "$EVOTE_TEST_PYTHON" scripts/guarded_local_runtime_ci.py \
             --node "$(command -v node)" --signer "$RUNNER_TEMP/guarded-runtime-signer"
           git diff --exit-code
           git diff --check

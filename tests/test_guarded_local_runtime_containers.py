@@ -85,7 +85,7 @@ def test_mount_and_existing_isolation_guards_remain_strict(plan,monkeypatch,muta
     elif mutation == 'wrong_id': actual['Id'] = 'b'*64
     elif mutation == 'wrong_name': actual['Name'] = '/unowned-container'
     elif mutation == 'privileged': actual['HostConfig']['Privileged'] = True
-    elif mutation == 'lan': actual['HostConfig']['PortBindings']['5432/tcp'][0]['HostIp'] = '0.0.0.0'
+    elif mutation == 'lan': actual['HostConfig']['PortBindings'] = {'5432/tcp':[dict(HostIp='0.0.0.0',HostPort='55432')]}
     elif mutation == 'extra_port': actual['HostConfig']['PortBindings']['9999/tcp'] = [{'HostIp':'127.0.0.1','HostPort':'9999'}]
     elif mutation == 'not_running': actual['State']['Running'] = False
     elif mutation == 'host_bind': actual['HostConfig']['Binds'] = ['/host:/extra']
@@ -153,7 +153,7 @@ def test_coordinator_pinpoints_failures_and_cleanup_preserves_original_stage(pla
     fixtures = {kind:raw_container_fixture(plan,kind) for kind in ('ra','voting')}
     for kind in ('ra','voting'):
         if fail_at == 'container_'+kind+'_inspect':
-            if predicate == 'policy_effective_ports': fixtures[kind][0]['NetworkSettings']['Ports'] = {'5432/tcp':None}
+            if predicate == 'policy_effective_ports': fixtures[kind][0]['NetworkSettings']['Ports'] = {'5432/tcp':[dict(HostIp='127.0.0.1',HostPort='55432')]}
             else: fixtures[kind][0]['Mounts'].append(dict(Type='tmpfs',Destination='/run/evote-secrets',RW=True))
     stage = ['preflight']; operations = []
     def docker(*args,**kwargs):
@@ -201,8 +201,8 @@ def test_offline_source_policy_remains_review_only(plan):
 
 
 def test_policy_diagnostics_pass_positive_contract_without_claiming_engine_compatibility(plan):
-    # This is a policy-contract observation, not evidence that --internal creates
-    # published host ports. The separate negative tests retain that distinction.
+    # Pure offline model: no Docker port publication is allowed; readiness needs
+    # the separately supervised and independently validated live relay.
     from tests.test_local_demo_policy import observation
     policy.validate_container(plan,'ra','a'*64,observation(plan))
     assert policy.CONTAINER_POLICY_PREDICATES <= boundary.CONTAINER_PREDICATES
@@ -226,8 +226,9 @@ def test_each_pure_policy_guard_has_its_own_fixed_failure_id(plan,predicate):
     elif predicate == 'policy_pid_namespace': observed['HostConfig']['PidMode'] = 'host'
     elif predicate == 'policy_ipc_namespace': observed['HostConfig']['IpcMode'] = 'host'
     elif predicate == 'policy_autoremove': observed['HostConfig']['AutoRemove'] = True
-    elif predicate == 'policy_configured_ports': observed['HostConfig']['PortBindings'] = {}
-    elif predicate == 'policy_effective_ports': observed['NetworkSettings']['Ports'] = {'5432/tcp':None}
+    elif predicate == 'policy_configured_ports': observed['HostConfig']['PortBindings'] = {'5432/tcp':[dict(HostIp='127.0.0.1',HostPort='55432')]}
+    elif predicate == 'policy_publish_all': observed['HostConfig']['PublishAllPorts'] = True
+    elif predicate == 'policy_effective_ports': observed['NetworkSettings']['Ports'] = {'5432/tcp':[dict(HostIp='127.0.0.1',HostPort='55432')]}
     elif predicate == 'policy_persistent_mount': observed['Mounts'] = []
     elif predicate == 'policy_environment': observed['Config']['Env'].append('POSTGRES_PASSWORD=SECRET_CANARY')
     else: raise AssertionError('Uncovered policy diagnostic')
@@ -240,10 +241,10 @@ def test_each_pure_policy_guard_has_its_own_fixed_failure_id(plan,predicate):
     assert gate.failure(['container_ra_inspect'],caught.value) == f'FAIL guarded_local_runtime stage=container_ra_inspect predicate={predicate} category=assertion_error'
 
 
-@pytest.mark.parametrize('ports',[{},None,{'5432/tcp':None},{'5432/tcp':[]},
+@pytest.mark.parametrize('ports',[None,{'5432/tcp':[]},
     {'5432/tcp':[{'HostIp':'0.0.0.0','HostPort':'55432'}]},
     {'5432/tcp':[{'HostIp':'127.0.0.1','HostPort':'55433'}]}])
-def test_configured_bindings_do_not_prove_effective_published_ports(plan,monkeypatch,ports):
+def test_any_published_or_ambiguous_port_metadata_is_rejected(plan,monkeypatch,ports):
     actual,*_ = raw_container_fixture(plan)
     actual['NetworkSettings']['Ports'] = ports
     owned,commands = evidence(plan,monkeypatch,actual)
@@ -253,7 +254,7 @@ def test_configured_bindings_do_not_prove_effective_published_ports(plan,monkeyp
 
 @pytest.mark.parametrize('field,predicate',[
     ('Privileged','policy_privileged'),('NetworkMode','policy_network_mode'),('PidMode','policy_pid_namespace'),
-    ('IpcMode','policy_ipc_namespace'),('AutoRemove','policy_autoremove'),('PortBindings','policy_configured_ports')])
+    ('IpcMode','policy_ipc_namespace'),('AutoRemove','policy_autoremove'),('PortBindings','policy_configured_ports'),('PublishAllPorts','policy_publish_all')])
 def test_missing_inspect_fields_fail_with_precise_sanitized_identifiers(plan,field,predicate):
     from tests.test_local_demo_policy import observation
     observed = observation(plan); del observed['HostConfig'][field]
@@ -264,6 +265,7 @@ def test_missing_inspect_fields_fail_with_precise_sanitized_identifiers(plan,fie
 def test_invalid_stopped_port_metadata_has_a_separate_predicate(plan,monkeypatch):
     actual,*_ = raw_container_fixture(plan)
     actual['State']['Running'] = False
+    actual['NetworkSettings']['Ports'] = {'5432/tcp':[dict(HostIp='127.0.0.1',HostPort='55432')]}
     owned,commands = evidence(plan,monkeypatch,actual)
     with pytest.raises(policy.ReviewRefused) as caught: owned.verify_container('ra',running=False)
     assert caught.value.container_predicate == 'container_stopped_ports' and commands == []

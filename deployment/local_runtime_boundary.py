@@ -7,6 +7,7 @@ host inspection. Guest checks do not pretend to prove an uncompromised host.
 from dataclasses import dataclass
 from contextlib import contextmanager
 import hashlib
+import ipaddress
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,7 @@ import sys
 
 from deployment.local_demo_policy import (
     ReviewRefused, database_spec, fingerprint, labels, require, safe_environment,
-    validate_container, validate_network, validate_plan, validate_volume, CONTAINER_POLICY_PREDICATES,
+    validate_container, validate_network, validate_plan, validate_volume, CONTAINER_POLICY_PREDICATES, TRANSPORT_PREDICATES,
 )
 
 WAIT = 'while [ ! -s /run/evote-secrets/bootstrap-password ]; do sleep 0.05; done; exec /usr/local/bin/docker-entrypoint.sh "$@"'
@@ -29,7 +30,35 @@ CONTAINER_PREDICATES = frozenset({
     'container_inspect','running_state','entrypoint','image_identity','ownership_labels',
     'environment_overrides','persistent_mount','secret_tmpfs','secret_filesystem',
     'secret_file_ready','container_policy','container_stopped_ports','volume_identity','network_identity',
-}) | CONTAINER_POLICY_PREDICATES
+}) | CONTAINER_POLICY_PREDICATES | TRANSPORT_PREDICATES
+
+
+@dataclass(frozen=True)
+class Endpoint:
+    kind: str
+    container_id: str
+    network_id: str
+    endpoint_id: str
+    address: str
+    subnet: str
+    gateway: str
+    started_at: str
+    container_pid: int
+
+    def validate(self):
+        with container_check('relay_endpoint'):
+            require(self.kind in {'ra','voting'}, 'IDENTITY')
+            for value in (self.container_id,self.network_id,self.endpoint_id):
+                require(isinstance(value,str) and re.fullmatch('[0-9a-f]{64}',value) is not None, 'IDENTITY')
+            net = ipaddress.IPv4Network(self.subnet,strict=True)
+            ip, gateway = ipaddress.IPv4Address(self.address),ipaddress.IPv4Address(self.gateway)
+            require(any(net.subnet_of(ipaddress.IPv4Network(block)) for block in ('10.0.0.0/8','172.16.0.0/12','192.168.0.0/16'))
+                and ip in net and gateway in net and ip not in {net.network_address,net.broadcast_address,gateway}
+                and gateway not in {net.network_address,net.broadcast_address}, 'IDENTITY')
+            require(str(ip) == self.address and str(gateway) == self.gateway and str(net) == self.subnet, 'IDENTITY')
+            require(type(self.container_pid) is int and self.container_pid > 1 and isinstance(self.started_at,str)
+                and re.fullmatch(r'\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z',self.started_at), 'IDENTITY')
+            return self
 
 
 @contextmanager
@@ -137,7 +166,7 @@ class OwnedContainers:
             require(len(metadata) == 6 and metadata[:5] == ['regular file','600','postgres','postgres','1']
                 and metadata[5].isdigit() and 48 <= int(metadata[5]) <= 131072, 'OWNERSHIP')
 
-    def verify_container(self, kind, *, running=True):
+    def _verified_container(self, kind, *, running=True):
         """Also used explicitly by hosted tests; does NOT assert VM validation."""
         spec = database_spec(self.plan,kind)
         with container_check('container_inspect'):
@@ -182,7 +211,6 @@ class OwnedContainers:
                 # Stopped metadata is not live filesystem/port evidence.
                 with container_check('container_stopped_ports'):
                     require(actual['NetworkSettings']['Ports'] in ({},{'5432/tcp':None}), 'OWNERSHIP')
-                    observed['NetworkSettings'] = dict(actual['NetworkSettings'],Ports=actual['HostConfig']['PortBindings'])
             validate_container(self.plan,kind,self.ids[kind],observed)
         with container_check('volume_identity'):
             validate_volume(self.plan,kind,self.inspect('--type=volume',spec['volume']))
@@ -192,7 +220,37 @@ class OwnedContainers:
             require(set(actual['NetworkSettings']['Networks']) == {self.plan['network']}, 'OWNERSHIP')
         # Only exec metadata probes after ALL identity/isolation guards pass.
         if running: self.verify_secret_storage(self.ids[kind])
+        return actual,network
+
+    def verify_container(self, kind, *, running=True):
+        self._verified_container(kind,running=running)
+        spec = database_spec(self.plan,kind)
         return hashlib.sha256((self.ids[kind]+spec['marker']).encode()).hexdigest()
+
+    def endpoint(self, kind):
+        """Current owned endpoint, never an operator-supplied address or DNS name."""
+        actual,network = self._verified_container(kind)
+        with container_check('relay_network'):
+            require(network.get('EnableIPv6') is False and network['IPAM']['Driver'] == 'default'
+                and len(network['IPAM']['Config']) == 1 and set(network['Containers']) <= set(self.ids.values()), 'OWNERSHIP')
+            ipam = network['IPAM']['Config'][0]
+            attached = actual['NetworkSettings']['Networks'][self.plan['network']]
+            peer = network['Containers'][self.ids[kind]]
+            require(attached['NetworkID'] == network['Id'] and peer['EndpointID'] == attached['EndpointID']
+                and peer['Name'] == database_spec(self.plan,kind)['container'] and not peer.get('IPv6Address'), 'OWNERSHIP')
+            interface = ipaddress.IPv4Interface(peer['IPv4Address'])
+            require(str(interface.ip) == attached['IPAddress'] and str(interface.network) == ipam['Subnet']
+                # Moby intentionally does not SetGateway for internal bridges.
+                # IPAM still identifies the host bridge address; it is not a
+                # container default route or a permitted relay destination.
+                and attached['IPPrefixLen'] == interface.network.prefixlen and attached['Gateway'] == '', 'IDENTITY')
+            endpoint = Endpoint(kind,self.ids[kind],network['Id'],attached['EndpointID'],attached['IPAddress'],
+                ipam['Subnet'],ipam['Gateway'],actual['State']['StartedAt'],actual['State']['Pid']).validate()
+            # Bind the network observation to a second fresh container observation.
+            current = self.inspect(self.ids[kind])
+            require(current['Id'] == actual['Id'] and current['State'] == actual['State']
+                and current['NetworkSettings']['Networks'] == actual['NetworkSettings']['Networks'], 'IDENTITY')
+            return endpoint
 
     def verify(self, kind):
         verify_vm(self.plan,self.approval)

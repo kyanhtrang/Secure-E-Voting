@@ -51,7 +51,7 @@ def create(plan, approval, registry_directory, bootstrap_passwords, *, confirmat
             label_args = [item for key,value in labels(plan,kind).items() for item in ('--label',key+'='+value)]
             docker('volume','create',*label_args,spec['volume']); record('volume',spec['volume'],spec['volume'])
             ids[kind] = docker('run','--detach','--name',spec['container'],*label_args,'--network',plan['network'],
-                '--publish','127.0.0.1:'+str(spec['port'])+':5432','--mount','type=volume,src='+spec['volume']+',dst=/var/lib/postgresql',
+                '--mount','type=volume,src='+spec['volume']+',dst=/var/lib/postgresql',
                 '--tmpfs','/run/evote-secrets:rw,noexec,nosuid,nodev,mode=0755',
                 '--env','POSTGRES_PASSWORD_FILE=/run/evote-secrets/bootstrap-password',
                 '--env','POSTGRES_INITDB_ARGS=--auth-host=scram-sha-256 --auth-local=peer',
