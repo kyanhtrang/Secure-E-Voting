@@ -151,7 +151,7 @@
       "verifiers": []
     }
   },
-  "source_digest": "6fda3721483dd9c615d81e9c4f8d487b42b52f5ba576a61bc3a76c0fa25492df",
+  "source_digest": "9166f469d9fe0e1532fa1470538dfe86892df7ae8ad3718cc4370a003057ee90",
   "transport": {
     "docker_published_ports": false,
     "kind": "owned-loopback-relay-v1",

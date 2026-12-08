@@ -31,7 +31,7 @@ TRANSPORT_PREDICATES = frozenset({'relay_endpoint','relay_network','relay_endpoi
     'relay_journal','relay_boot_identity','relay_partial_listener','relay_initialization',
     'relay_partial_startup','relay_partial_expected_denial','relay_partial_rollback','relay_partial_listener_preserved',
     'relay_spawn','relay_pidfd','relay_process_observation','relay_fd_transfer','relay_config_pipe',
-    'relay_ready_timeout','relay_ready_eof','relay_ready_frame'}) | WORKER_BOOT_PREDICATES
+    'relay_ready_timeout','relay_ready_eof','relay_ready_frame','relay_source_snapshot'}) | WORKER_BOOT_PREDICATES
 
 
 class ReviewRefused(Exception):
@@ -92,7 +92,7 @@ SOURCE_FILES = (
     'deployment/local_runtime_custody.py','deployment/local_runtime_processes.py','deployment/local_runtime_apps.py',
     'deployment/local_runtime_worker.py','deployment/local_runtime_migrations.py','deployment/local_migrations/env.py',
     'deployment/local_runtime_setup.py','deployment/local_runtime_containers.py','scripts/local_demo_runtime.py','scripts/guarded_local_runtime_ci.py',
-    'deployment/local_runtime_relay.py','deployment/local_runtime_relay_worker.py',
+    'deployment/local_runtime_relay.py','deployment/local_runtime_relay_worker.py','deployment/hosted_relay_source.py',
     '.github/workflows/guarded-local-runtime.yml')
 MIGRATION_FOLDERS = ('ra','admin_ra','voting','admin_voting','tally','board')
 

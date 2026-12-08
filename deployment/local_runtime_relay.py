@@ -108,7 +108,14 @@ class RelaySupervisor:
         with container_check('relay_worker_binary'):
             binary = Path('/usr/bin/python3').resolve(strict=True)
             verify_binary(binary,hashlib.sha256(binary.read_bytes()).hexdigest())
-        return cls(source,accounts,journal,binary,hosted=True)
+        manager = cls(source,accounts,journal,binary,hosted=True)
+        try:
+            from deployment.hosted_relay_source import HostedRelaySource
+            manager.code = HostedRelaySource.create(source.plan)
+            manager.worker_root = manager.code.root
+            return manager
+        except BaseException:
+            manager.close(); raise
 
     def __init__(self, source, accounts, journal, python, *, hosted):
         import grp
@@ -146,8 +153,10 @@ class RelaySupervisor:
         self.lock = threading.RLock(); self.journal_lock = threading.Lock()
         with container_check('relay_boot_identity'):
             self.boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+        self.code,self.worker_root = None,ROOT
 
     def _collect(self, kind):
+        if self.code is not None: self.code.verify()
         if self.hosted:
             from scripts.voting_postgres_ci import require_ci
             require_ci()
@@ -232,8 +241,8 @@ class RelaySupervisor:
                 with container_check('relay_spawn'):
                     parent,control = socket.socketpair()
                     uid,gid = self.accounts[kind]
-                    process = subprocess.Popen([str(self.python),'-I','-S',str(ROOT/'deployment/local_runtime_relay_worker.py'),
-                        str(listener.fileno()),str(control.fileno())],cwd=ROOT,
+                    process = subprocess.Popen([str(self.python),'-I','-S','-B',str(self.worker_root/'deployment/local_runtime_relay_worker.py'),
+                        str(listener.fileno()),str(control.fileno())],cwd=self.worker_root,
                         env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','PYTHONUNBUFFERED':'1'},
                         user=uid,group=gid,extra_groups=[],umask=0o077,start_new_session=True,
                         pass_fds=(listener.fileno(),control.fileno()),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
@@ -310,4 +319,5 @@ class RelaySupervisor:
                 try: self.stop_one(kind)
                 except Exception: refused.append(kind)
             require(not refused, 'OWNERSHIP')
+            if getattr(self,'code',None) is not None: self.code.close()
             with self.journal_lock: self.journal.close()
