@@ -93,6 +93,31 @@ def raw_connect(plan,kind,login,password,*,transport,maintenance=False):
     except BaseException: conn.close(); raise
 
 
+def verify_connection_denial(plan, kind, reason, error):
+    """Pinned psycopg/libpq handshake contract; never log the private message.
+
+    Connection polling errors have no PGresult/SQLSTATE. Accept only the exact
+    expected FATAL from this already-verified loopback cluster, with matching
+    failed connection metadata and a completed password challenge. A timeout,
+    query error or generic OperationalError is never evidence of a denial.
+    """
+    require(reason in {'password','database'}, 'ROLE')
+    spec = database_spec(plan,kind)
+    database = spec['name'] if reason == 'password' else database_spec(plan,'voting' if kind == 'ra' else 'ra')['name']
+    login = kind+'_migrator_login'
+    require(type(error) is psycopg.OperationalError and error.sqlstate is None, 'ROLE')
+    conn = error.pgconn
+    require(conn is not None and conn.status == psycopg.pq.ConnStatus.BAD
+        and conn.transaction_status == psycopg.pq.TransactionStatus.UNKNOWN and conn.used_password is True, 'ROLE')
+    require((conn.host,conn.hostaddr,conn.port,conn.db,conn.user) ==
+        (b'127.0.0.1',b'127.0.0.1',str(spec['port']).encode('ascii'),database.encode('ascii'),login.encode('ascii')), 'ROLE')
+    detail = ('password authentication failed for user "'+login+'"' if reason == 'password'
+        else 'database "'+database+'" does not exist')
+    expected = ('connection to server at "127.0.0.1", port '+str(spec['port'])+' failed: FATAL:  '+detail+'\n').encode('ascii')
+    raw = conn.error_message
+    require(type(raw) is bytes and len(raw) <= 2048 and raw == expected, 'ROLE')
+
+
 def verify_partial_startup(transport):
     """Expect only the deliberate occupied Voting socket, never another failure.
 
@@ -337,7 +362,7 @@ def run(node, signer, state):
             for kind,other in (('ra','voting'),('voting','ra')):
                 try:
                     with raw_connect(plan,kind,kind+'_migrator_login',passwords[other+'_migrator_login'],transport=transport): pass
-                except psycopg.Error as error: require(error.sqlstate in {'28P01','28000'}, 'ROLE')
+                except psycopg.Error as error: verify_connection_denial(plan,kind,'password',error)
                 else: require(False, 'ROLE')
                 # Correct password cannot turn one relay into access to the
                 # other cluster. The wrong generated DB does not exist here.
@@ -347,7 +372,7 @@ def run(node, signer, state):
                         dbname=database_spec(plan,other)['name'],user=kind+'_migrator_login',
                         password=passwords[kind+'_migrator_login'].get_secret_value(),passfile='/dev/null',
                         sslmode='disable',connect_timeout=2): pass
-                except psycopg.Error as error: require(error.sqlstate == '3D000', 'ROLE')
+                except psycopg.Error as error: verify_connection_denial(plan,kind,'database',error)
                 else: require(False, 'ROLE')
             for login,factory in factories.items():
                 kind = ROLE_DATABASE[login]
