@@ -81,7 +81,7 @@ def raw_connect(plan,kind,login,password,*,transport,maintenance=False):
     require(not maintenance or login == 'postgres', 'ROLE')
     conn = psycopg.connect(host='127.0.0.1',hostaddr='127.0.0.1',port=spec['port'],
         dbname='postgres' if maintenance else spec['name'],user=login,password=password.get_secret_value(),
-        service='',passfile='/dev/null',sslmode='disable',connect_timeout=2,autocommit=maintenance,
+        passfile='/dev/null',sslmode='disable',connect_timeout=2,autocommit=maintenance,
         options='-c statement_timeout=30000 -c lock_timeout=3000')
     try:
         row = conn.execute(IDENTITY_SQL).fetchone()
@@ -345,7 +345,7 @@ def run(node, signer, state):
                 try:
                     with psycopg.connect(host='127.0.0.1',hostaddr='127.0.0.1',port=database_spec(plan,kind)['port'],
                         dbname=database_spec(plan,other)['name'],user=kind+'_migrator_login',
-                        password=passwords[kind+'_migrator_login'].get_secret_value(),service='',passfile='/dev/null',
+                        password=passwords[kind+'_migrator_login'].get_secret_value(),passfile='/dev/null',
                         sslmode='disable',connect_timeout=2): pass
                 except psycopg.Error as error: require(error.sqlstate == '3D000', 'ROLE')
                 else: require(False, 'ROLE')

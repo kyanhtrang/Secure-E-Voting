@@ -140,9 +140,10 @@ def connection_factory(plan, service, login, password, *, boundary):
         try:
             safe_environment(os.environ)
             boundary()
-            # Suppress libpq's implicit service/password-file discovery too.
+            # PG* is rejected above. Omit service: an empty value is a service
+            # name, not a disable switch. Keep password-file discovery disabled.
             conn = psycopg.connect(host=spec['host'],hostaddr='127.0.0.1',port=spec['port'],dbname=spec['name'],
-                user=login,password=password.get_secret_value(),service='',passfile='/dev/null',sslmode='disable',
+                user=login,password=password.get_secret_value(),passfile='/dev/null',sslmode='disable',
                 connect_timeout=5,application_name='evote-guarded-local',
                 options='-c statement_timeout=30000 -c lock_timeout=3000 -c search_path=pg_catalog')
             if login == 'voting_board_login': conn.execute('SET TRANSACTION READ ONLY')

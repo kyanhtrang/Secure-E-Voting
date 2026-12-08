@@ -112,7 +112,7 @@ def test_no_ambient_libpq_discovery_and_every_connection_has_live_boundary(plan,
     live = Mock(); factory = db.connection_factory(plan,'voting','voting_ballot_login',SecretStr('synthetic-test-only'),boundary=live)
     assert factory() is conn and factory() is conn
     assert live.call_count == check.call_count == 2
-    assert connect.call_args.args == () and connect.call_args.kwargs['passfile'] == '/dev/null' and connect.call_args.kwargs['service'] == ''
+    assert connect.call_args.args == () and connect.call_args.kwargs['passfile'] == '/dev/null' and 'service' not in connect.call_args.kwargs
     monkeypatch.setenv('PGSERVICE','SECRET_CANARY')
     with pytest.raises(policy.ReviewRefused) as caught: factory()
     assert connect.call_count == 2 and 'SECRET_CANARY' not in str(caught.value)

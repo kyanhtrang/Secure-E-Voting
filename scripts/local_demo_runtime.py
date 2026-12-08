@@ -66,7 +66,7 @@ def setup_factory(plan, kind, containers, password):
     def connect():
         safe_environment(); containers.verify(kind)
         conn = psycopg.connect(host='127.0.0.1',hostaddr='127.0.0.1',port=spec['port'],dbname=spec['name'],
-            user=kind+'_migrator_login',password=password.get_secret_value(),service='',passfile='/dev/null',
+            user=kind+'_migrator_login',password=password.get_secret_value(),passfile='/dev/null',
             sslmode='disable',connect_timeout=5,options='-c statement_timeout=30000 -c lock_timeout=3000')
         try: setup_identity(conn,plan,kind); return conn
         except BaseException: conn.close(); raise
@@ -265,12 +265,12 @@ def main(argv=None):
             def maintenance():
                 containers.verify(kind)
                 return psycopg.connect(host='127.0.0.1',hostaddr='127.0.0.1',port=spec['port'],dbname='postgres',user='postgres',
-                    password=bootstrap_password.get_secret_value(),service='',passfile='/dev/null',sslmode='disable',
+                    password=bootstrap_password.get_secret_value(),passfile='/dev/null',sslmode='disable',
                     connect_timeout=5,autocommit=True,options='-c statement_timeout=30000 -c lock_timeout=3000')
             bootstrap(plan,approval,kind,maintenance,credentials,boundary=lambda:containers.verify(kind),confirmation=confirmation)
             containers.verify(kind)
             conn = psycopg.connect(host='127.0.0.1',hostaddr='127.0.0.1',port=spec['port'],dbname=spec['name'],user='postgres',
-                password=bootstrap_password.get_secret_value(),service='',passfile='/dev/null',sslmode='disable',connect_timeout=5,
+                password=bootstrap_password.get_secret_value(),passfile='/dev/null',sslmode='disable',connect_timeout=5,
                 options='-c statement_timeout=30000 -c lock_timeout=3000')
             with conn:
                 row = conn.execute(IDENTITY_SQL).fetchone()
