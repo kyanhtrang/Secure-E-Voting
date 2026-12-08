@@ -1,6 +1,7 @@
 """Offline connection-option tests. No database, valid endpoint or user files."""
 import ast
 import os
+import stat
 import subprocess
 import sys
 from unittest.mock import MagicMock, Mock
@@ -18,6 +19,8 @@ def test_native_libpq_service_expansion_precedes_invalid_endpoint_validation(tmp
     # password file discovery is redirected to our own empty synthetic files.
     service = tmp_path/'synthetic-service.conf'; service.write_bytes(b'')
     password = tmp_path/'synthetic-passfile'; password.write_bytes(b'')
+    password.chmod(0o600)
+    if os.name == 'posix': assert stat.S_IMODE(password.stat().st_mode) == 0o600
     env = {k:v for k,v in os.environ.items() if not k.upper().startswith('PG')}
     env.update(PGSERVICEFILE=str(service), PGSYSCONFDIR=str(tmp_path),
                PGPASSFILE=str(password), HOME=str(tmp_path), APPDATA=str(tmp_path))
