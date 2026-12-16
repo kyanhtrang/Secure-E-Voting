@@ -1,0 +1,92 @@
+name: Complete real election through guarded transport
+"on":
+  push:
+    branches: [feat/guarded-local-runtime]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  guarded-full-election-e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      PYTHONUTF8: "1"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      GOTOOLCHAIN: local
+      GOFLAGS: -mod=readonly
+      GOWORK: "off"
+    defaults:
+      run:
+        shell: bash --noprofile --norc -euo pipefail {0}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.11.9"
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "24.22.3"
+          package-manager-cache: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16
+        with:
+          go-version: "1.25.14"
+          cache: false
+      - name: Locked dependencies and database-free regressions
+        run: |
+          umask 077
+          python -m venv "$RUNNER_TEMP/guarded-election-python"
+          gate_python="$RUNNER_TEMP/guarded-election-python/bin/python"
+          printf 'EVOTE_TEST_PYTHON=%s\n' "$gate_python" >> "$GITHUB_ENV"
+          "$gate_python" -m pip install --no-deps -r backend/voting/requirements.lock.txt
+          "$gate_python" -m pip check
+          "$gate_python" scripts/voting_postgres_ci.py --verify-dependencies
+          npm --prefix crypto_interop ci --ignore-scripts
+          npm --prefix crypto_interop ls --all
+          npm --prefix crypto_interop run build
+          export EVOTE_TEST_NODE="$(command -v node)"
+          "$gate_python" -m pytest tests/ crypto_interop/ -q
+          node --test crypto_interop/dist/pending_state.test.js
+          python -I -S scripts/local_demo_preflight.py check --public-plan deployment/evote-local-demo-plan.json
+      - name: Native CIRCL regression and reviewed interoperability
+        run: |
+          cd crypto_interop/signer
+          go mod download
+          go mod verify
+          go test -count=1 ./...
+          go test -count=1 github.com/cloudflare/circl/blindsign/blindrsa -run '^TestVectors$'
+          go build -o "$RUNNER_TEMP/guarded-election-signer" ./cmd/ra-credential-signer
+          go build -o "$RUNNER_TEMP/guarded-election-vector-signer" .
+          cd ../..
+          "$EVOTE_TEST_PYTHON" crypto_interop/gate.py --node "$(command -v node)" --signer "$RUNNER_TEMP/guarded-election-vector-signer"
+      - name: Existing frontend and all synthetic browser regressions
+        run: |
+          npm --prefix frontend ci --ignore-scripts
+          npm --prefix frontend ls --all
+          npm --prefix frontend run check
+          npm --prefix frontend test
+          npm --prefix frontend run build
+          cd frontend
+          npx --no-install playwright install --with-deps chromium
+          npm run test:browser
+          npm run test:voting-browser
+          npm run test:admin-browser
+          npm run test:tally-browser
+          npm run test:board-browser
+      - name: Dedicated unprivileged relay and application identities
+        run: |
+          for service in relay_ra relay_voting admin voting tally publisher board ra_a ra_b; do
+            sudo -n useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "evote_$service"
+          done
+      - name: Complete guarded real election (not VM deployment)
+        run: |
+          sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_TEMP \
+            "$EVOTE_TEST_PYTHON" scripts/guarded_full_election_e2e.py \
+            --node "$(command -v node)" --signer "$RUNNER_TEMP/guarded-election-signer"
+          git diff --exit-code
+          git diff --check
+      - name: Remove only owned generated public executables
+        if: always()
+        run: |
+          rm -f -- "$RUNNER_TEMP/guarded-election-signer" "$RUNNER_TEMP/guarded-election-vector-signer"

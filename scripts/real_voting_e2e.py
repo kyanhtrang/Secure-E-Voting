@@ -300,12 +300,12 @@ def service_process(role, config):
 
 
 @contextmanager
-def frontend(node, ra, voting, pin):
+def frontend(node, ra, voting, pin, *, child_factory=None):
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0)); port = reserved.getsockname()[1]
     env = dict(os.environ, RA_DEMO_TARGET=ra, VOTING_DEMO_TARGET=voting,
         VITE_ENABLE_VOTING="true", VITE_MANIFEST_AUTHORITY_PIN=b64encode(pin))
-    with child([str(node),str(ROOT/"frontend/node_modules/vite/bin/vite.js"),"--mode","local-demo",
+    with (child_factory or child)([str(node),str(ROOT/"frontend/node_modules/vite/bin/vite.js"),"--mode","local-demo",
                 "--host","127.0.0.1","--port",str(port),"--strictPort"],env=env,cwd=ROOT/"frontend") as process:
         origin = "http://127.0.0.1:"+str(port)
         opener = build_opener(ProxyHandler({}))

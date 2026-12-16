@@ -93,7 +93,11 @@ SOURCE_FILES = (
     'deployment/local_runtime_worker.py','deployment/local_runtime_migrations.py','deployment/local_migrations/env.py',
     'deployment/local_runtime_setup.py','deployment/local_runtime_containers.py','scripts/local_demo_runtime.py','scripts/guarded_local_runtime_ci.py',
     'deployment/local_runtime_relay.py','deployment/local_runtime_relay_worker.py','deployment/hosted_relay_source.py',
-    '.github/workflows/guarded-local-runtime.yml')
+    '.github/workflows/guarded-local-runtime.yml',
+    'scripts/guarded_full_election_e2e.py','scripts/guarded_election_services.py',
+    'scripts/real_voting_e2e.py','scripts/voting_tally_e2e.py','scripts/admin_voter_e2e.py',
+    'tests/__init__.py','tests/voting_helpers.py',
+    '.github/workflows/guarded-full-election-e2e.yml')
 MIGRATION_FOLDERS = ('ra','admin_ra','voting','admin_voting','tally','board')
 
 

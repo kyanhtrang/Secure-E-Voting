@@ -261,8 +261,8 @@ def keys(directory):
 
 
 @contextmanager
-def browser(node, config):
-    with real.child([str(node), "--experimental-strip-types", str(ROOT / "frontend/tests/real-voting-tally.mjs"),
+def browser(node, config, *, child_factory=None):
+    with (child_factory or real.child)([str(node), "--experimental-strip-types", str(ROOT / "frontend/tests/real-voting-tally.mjs"),
                      "--real-services-only"], cwd=ROOT / "frontend") as process:
         send(process, config)
         event = browser_event(process, timeout=150)
@@ -285,13 +285,13 @@ def assert_ballots(db, election, voters, receipts):
             check(conn.execute("SELECT count(*) FROM ra.ra_audit_events WHERE voter_id=%s AND election_id=%s AND event_type='BLIND_ISSUANCE_ISSUED'", (voter,election)).fetchone() == (1,), "Issuance audit missing")
 
 
-def verify_report(result, election, config_hash, candidates, pin):
+def verify_report(result, election, config_hash, candidates, pin, *, signing_key_id="combined-test-snapshot"):
     check(set(result) == {"report", "report_digest", "signature", "signing_key_id", "candidates"}, "Unexpected HTTP report fields")
     report = result["report"]
     raw = rfc8785.dumps(report)
     ed25519.Ed25519PublicKey.from_public_bytes(pin).verify(b64decode(result["signature"], 64), b"EVOTE-TALLY-REPORT-v1\0" + raw)
     check(hashlib.sha256(raw).hexdigest() == result["report_digest"]
-          and result["signing_key_id"] == "combined-test-snapshot", "Aggregate signature binding mismatch")
+          and result["signing_key_id"] == signing_key_id, "Aggregate signature binding mismatch")
     check(report["election_id"] == str(election) and report["election_config_digest"] == config_hash
           and result["candidates"] == candidates, "Aggregate configuration mismatch")
     check(type(report["report_version"]) is int and report["report_version"] == 1
@@ -478,7 +478,7 @@ def run(node, signer, stage, *, publication=None):
     checkpoint("cleanup")
 
 
-def verify_database(db, election, result, pin, evidence):
+def verify_database(db, election, result, pin, evidence, *, signing_key_id="combined-test-snapshot"):
     with db.voting_fixture() as conn:
         check(conn.execute("SELECT e.status,c.phase,c.ra_ready FROM voting.elections e JOIN voting_admin.controls c USING(election_id) WHERE election_id=%s",(election,)).fetchone() == ("TALLIED","TALLIED",True),"Tally lifecycle mismatch")
         check(conn.execute("SELECT count(*) FROM voting.tally_jobs WHERE election_id=%s AND status='SUCCEEDED'",(election,)).fetchone() == (1,),"Multiple successful jobs")
@@ -496,8 +496,8 @@ def verify_database(db, election, result, pin, evidence):
               and bytes(row[1]).hex() == digest == result["report"]["snapshot_digest"]
               and manifest == {"manifest_version":1,"election_id":str(election),"election_config_digest":result["report"]["election_config_digest"],
                   "snapshot_schema_version":1,"snapshot_digest":digest,"ballot_count":2,"digest_algorithm":"SHA-256",
-                  "signature_algorithm":"Ed25519","signing_key_id":"combined-test-snapshot"}
-              and row[4] == "combined-test-snapshot" and len(snapshot["ballots"]) == 2,"Snapshot/report binding mismatch")
+                  "signature_algorithm":"Ed25519","signing_key_id":signing_key_id}
+              and row[4] == signing_key_id and len(snapshot["ballots"]) == 2,"Snapshot/report binding mismatch")
         check(snapshot["election_id"] == str(election) and snapshot["election_config_digest"] == result["report"]["election_config_digest"],"Snapshot configuration mismatch")
         check((evidence / (digest + ".json")).read_bytes() == rfc8785.dumps({"snapshot":snapshot,"manifest":manifest,"signature":b64encode(signature)}),"Independent evidence mismatch")
         receipts = conn.execute("SELECT encode(receipt_hash,'hex') FROM voting.accepted_ballots WHERE election_id=%s",(election,)).fetchall()

@@ -8,12 +8,22 @@ import { VotingWorkflow } from './workflow';
 import { type ProtectedState, type RecoveryStore } from './recovery';
 
 let material:Awaited<ReturnType<typeof testMaterial>>;
-beforeAll(async()=>{material=await testMaterial();});
+let issued:ProtectedState;
 function store():RecoveryStore { const rows=new Map<string,ProtectedState>();return {list:async()=>[...rows.values()],save:async(blob,create)=>{if(create && rows.has(blob.context.election_id))throw new Error('existing');rows.set(blob.context.election_id,structuredClone(blob));}}; }
 const pass='Synthetic browser recovery phrase';
-async function ready(flow:VotingWorkflow) {
+// Post-issuance cases share only an encrypted snapshot within this synthetic
+// election. Each restores its own workflow, storage and fresh protection salt.
+beforeAll(async()=>{
+  material=await testMaterial();
+  const flow=new VotingWorkflow(material.pin,store(),anonymousClient(false));
   await flow.prepare(material.bundle,material.bundle.manifest.candidates[0]!.candidate_id,pass);
   await flow.issue(async payload=>({status:'issued',ra_key_id:'test-ra',profile:material.bundle.manifest.profile,blind_sig:b64(await RSABSSA.SHA384.PSS.Randomized().blindSign(material.ra.privateKey,unb64(payload.blinded_msg)))}));
+  expect(flow.state?.phase).toBe('ready');
+  issued=structuredClone(flow.protectedState!);
+  flow.forgetMemory();
+});
+async function ready(flow:VotingWorkflow) {
+  await flow.restore(structuredClone(issued),pass);
   expect(flow.state?.phase).toBe('ready');
 }
 it('commits protected pending before issuance; signing failure retries exact request and double-clicks do not issue twice',async()=>{

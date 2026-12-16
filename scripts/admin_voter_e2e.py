@@ -323,7 +323,10 @@ def publisher_denied(db):
             conn.execute("GRANT EXECUTE ON FUNCTION " + signature + " TO ra_election_publisher_login")
 
 
-def create_election(origin, token, db, principal, voter, scenario, pin, catalogue, stage):
+def create_election(origin, token, db, principal, voter, scenario, pin, catalogue, stage, *, keyset_id=None):
+    check(scenario in SCENARIOS, "Unknown diagnostic scenario")
+    if keyset_id is None: keyset_id = scenario
+    check(type(keyset_id) is str and bool(keyset_id) and keyset_id in catalogue, "Unknown approved keyset")
     with db.voting_fixture() as conn: now = conn.execute("SELECT clock_timestamp()").fetchone()[0].replace(microsecond=0)
     fields = {"title": "Synthetic Admin-to-Voter " + scenario,
         "opens_at": (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -338,15 +341,16 @@ def create_election(origin, token, db, principal, voter, scenario, pin, catalogu
     row = http(origin, base, 200, method="PUT", token=token, data=dict(fields, revision=row["revision"]))
     check(row["opens_at"] == fields["opens_at"] and row["closes_at"] == fields["closes_at"], "Window update not applied")
     approved = http(origin, "/api/v1/admin/keysets", 200, token=token)
-    check(next(k for k in approved["keysets"] if k["keyset_id"] == scenario) ==
-          {"keyset_id": scenario, "ra_key": catalogue[scenario]["ra_key"], "tally_key": catalogue[scenario]["tally_key"]}, "Approved keyset mismatch")
+    check([k for k in approved["keysets"] if k["keyset_id"] == keyset_id] ==
+          [{"keyset_id": keyset_id, "ra_key": catalogue[keyset_id]["ra_key"], "tally_key": catalogue[keyset_id]["tally_key"]}], "Approved keyset mismatch")
     checkpoint("admin_draft", scenario)
     stage[0] = "admin_finalize"
     row = http(origin, base + "/finalize", 200, method="POST", token=token,
-        data={"revision": row["revision"], "keyset_id": scenario})
+        data={"revision": row["revision"], "keyset_id": keyset_id})
     manifest, digest = verify_manifest(row["bundle"], pin, str(election))
     check(row["phase"] == "FROZEN" and not row["ra_ready"] and row["config_hash"] == digest
-          and manifest["ra_key"] == catalogue[scenario]["ra_key"], "Finalized configuration invalid")
+          and manifest["ra_key"] == catalogue[keyset_id]["ra_key"]
+          and manifest["tally_key"] == catalogue[keyset_id]["tally_key"], "Finalized configuration invalid")
     with db.voting_fixture() as conn:
         check(conn.execute("SELECT config_bytes FROM voting.election_configs WHERE election_id=%s", (election,)).fetchone() == (canonical_manifest(manifest),), "Canonical manifest mismatch")
     policy_state(db, election, "FROZEN", False, None)

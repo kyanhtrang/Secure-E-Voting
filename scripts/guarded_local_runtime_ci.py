@@ -148,7 +148,7 @@ def verify_partial_startup(transport):
         transport.close()
 
 
-def run(node, signer, state):
+def run(node, signer, state, *, election_journey=None):
     ci.require_ci(); ci.verify_dependencies()
     require(node.is_absolute() and signer.is_absolute() and node.is_file() and signer.is_file(), 'SOURCE')
     plan = new_plan(); approval = HostedApproval(plan)
@@ -252,6 +252,12 @@ def run(node, signer, state):
                 factories[login] = connection_factory(plan,service,login,passwords[login],boundary=lambda kind=kind:transport.verify(kind))
                 with factories[login](): pass
         checkpoint('runtime_acl')
+        if election_journey is not None:
+            # Hosted composition only. All resources, SQL identities and runtime
+            # capabilities above are checked before handing out private factories.
+            election_journey(plan=plan, approval=approval, passwords=passwords,
+                setup=setup, factories=factories, transport=transport)
+            return
         credentials = {name:SecretStr(secrets.token_urlsafe(32)) for name in ('admin','tally','voter_a','voter_b')}
         payload = _materials(credentials)
         for login in ROLE_DATABASE: payload['passwords'][login] = passwords[login].get_secret_value()
@@ -395,6 +401,10 @@ def run(node, signer, state):
                 require(client.get('/api/v1/ra/auth/me',headers={'Authorization':'Bearer '+tokens[i]}).status_code == 401,'IDENTITY')
             checkpoint('denials')
     finally:
+        # A hosted application composition may refuse to stop an unidentified
+        # child. Never tear its databases/leases down underneath that child.
+        if getattr(sys.exc_info()[1], 'preserve_resources', False):
+            raise sys.exc_info()[1]
         failed_stage = state[0] if sys.exc_info()[0] is not None else None
         state[0] = 'cleanup'
         if transport is not None: transport.close()
