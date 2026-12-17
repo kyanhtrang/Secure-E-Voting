@@ -16,7 +16,7 @@ import stat
 import subprocess
 import sys
 import sysconfig
-import tempfile
+import secrets
 import threading
 import time
 
@@ -135,7 +135,8 @@ def authorize():
 
 CLOSURE_CHECKS = frozenset({
     'source_validation','source_inventory','source_copy','source_binding',
-    'destination_parent','destination_create','destination_permissions',
+    'parent_owner','parent_permissions','unsafe_ancestor','parent_symlink','parent_noexec',
+    'parent_identity','parent_acl','parent_cleanup','destination_create','destination_permissions',
     'interpreter','stdlib','dependencies','shared_library','native_signer',
     'ownership','permissions','digest','accounts','service_access','runtime_imports',
     'private_directory','private_journal','closure_verify','closure_cleanup',
@@ -186,20 +187,134 @@ def read_source(source):
         return raw
 
 
+EXECUTION_BASE = Path('/var/lib')
+
+
+def check_directory(info, *, ancestor):
+    with closure_check('parent_symlink'):
+        require(not stat.S_ISLNK(info.st_mode), 'OWNERSHIP')
+    with closure_check('unsafe_ancestor' if ancestor else 'parent_owner'):
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0, 'OWNERSHIP')
+    with closure_check('unsafe_ancestor' if ancestor else 'parent_permissions'):
+        require(not info.st_mode & 0o022, 'OWNERSHIP')
+
+
+def directory_id(info):
+    return info.st_dev, info.st_ino
+
+
+@contextmanager
+def trusted_directory(path):
+    """Walk from / with pinned descriptors, never resolving a symlink."""
+    with closure_check('unsafe_ancestor'):
+        require(path.is_absolute() and '..' not in path.parts, 'OWNERSHIP')
+    with ExitStack() as stack:
+        fd = None
+        chain = []
+        for part in path.parts:
+            ancestor = len(chain)+1 < len(path.parts)
+            with closure_check('unsafe_ancestor' if ancestor else 'parent_identity'):
+                before = os.stat(part,dir_fd=fd,follow_symlinks=False)
+                check_directory(before,ancestor=ancestor)
+                fd = os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+                stack.callback(os.close,fd)
+                after = os.fstat(fd)
+                check_directory(after,ancestor=ancestor)
+                require(directory_id(before)==directory_id(after), 'OWNERSHIP')
+                chain.append(directory_id(after))
+        with closure_check('parent_noexec'):
+            require(not os.fstatvfs(fd).f_flag & os.ST_NOEXEC, 'SOURCE')
+        yield fd, tuple(chain)
+
+
+def legacy_observation():
+    # Evidence only. Never create, execute or change permissions under /opt.
+    try:
+        with trusted_directory(Path('/opt')): result = 'accepted'
+    except (ReviewRefused,OSError) as error:
+        result = getattr(error,'closure_check',None)
+        if result not in CLOSURE_CHECKS: result = 'unavailable'
+    print('INFO guarded_full_election legacy_parent='+result,flush=True)
+
+
+class ExecutionParent:
+    """Exclusive per-run traversal gate; never adopt a pre-existing directory."""
+    def __init__(self):
+        authorize()
+        self.name = 'evote-election-'+secrets.token_hex(16)
+        self.path = EXECUTION_BASE/self.name
+        self.acl = None
+        self.closed = False
+        with trusted_directory(EXECUTION_BASE) as (base,chain):
+            with closure_check('destination_create'):
+                os.mkdir(self.name,0o700,dir_fd=base)
+                created = os.stat(self.name,dir_fd=base,follow_symlinks=False)
+                self.chain = chain+(directory_id(created),)
+        try:
+            self.verify()
+        except BaseException as primary:
+            try: self.remove()
+            except BaseException as cleanup: primary.cleanup_failures = (cleanup,)
+            raise
+
+    def verify(self):
+        with trusted_directory(self.path) as (fd,chain):
+            with closure_check('parent_identity'):
+                require(not self.closed and chain == self.chain, 'OWNERSHIP')
+            with closure_check('parent_permissions'):
+                require(stat.S_IMODE(os.fstat(fd).st_mode)==(0o700 if self.acl is None else 0o710),
+                        'OWNERSHIP')
+            with closure_check('parent_acl'):
+                require('system.posix_acl_default' not in os.listxattr(fd), 'OWNERSHIP')
+                if self.acl is not None:
+                    require(os.getxattr(fd,'system.posix_acl_access') == self.acl, 'OWNERSHIP')
+
+    def grant_traversal(self, accounts):
+        self.verify()
+        with closure_check('parent_acl'):
+            require(self.acl is None and set(accounts)==set(SLOTS.values()), 'OWNERSHIP')
+            users = sorted(uid for uid,_ in accounts.values())
+            require(len(set(users))==len(accounts) and all(type(uid) is int and uid>0 for uid in users), 'OWNERSHIP')
+            entries = ['user::rwx', *('user:'+str(uid)+':--x' for uid in users),
+                       'group::---','mask::--x','other::---']
+            # Use the already verified directory descriptor, not a new path lookup.
+            with trusted_directory(self.path) as (fd,chain):
+                require(chain == self.chain, 'OWNERSHIP')
+                target = '/proc/self/fd/'+str(fd)
+                options = dict(pass_fds=(fd,),env={'LANG':'C','PATH':'/usr/bin:/bin'},
+                    stdin=subprocess.DEVNULL,capture_output=True,check=True,timeout=10)
+                subprocess.run(['/usr/bin/setfacl','-n','--set='+','.join(entries),target],**options)
+                actual = subprocess.run(['/usr/bin/getfacl','-cpn',target],**options)
+                require(actual.stdout.decode('ascii').strip().splitlines()==entries, 'OWNERSHIP')
+                self.acl = os.getxattr(fd,'system.posix_acl_access')
+        self.verify()
+
+    def remove(self):
+        with closure_check('parent_cleanup'):
+            with trusted_directory(EXECUTION_BASE) as (base,chain):
+                info = os.stat(self.name,dir_fd=base,follow_symlinks=False)
+                require(not self.closed and stat.S_ISDIR(info.st_mode) and info.st_uid==0
+                        and chain+(directory_id(info),)==self.chain, 'OWNERSHIP')
+                os.rmdir(self.name,dir_fd=base)  # Never recursive; unknown contents refuse.
+                self.closed = True
+
+
 class ExecutionClosure:
     """Exact root-owned public files outside runner home; no recursive removal."""
     def __init__(self, plan, signer):
         with closure_check('source_validation'):
             authorize(); validate_plan(plan)
-        parent = Path('/opt')
-        with closure_check('destination_parent'):
-            require(stat.S_ISDIR(parent.lstat().st_mode) and parent.stat().st_uid == 0
-                    and not parent.stat().st_mode & 0o022, 'OWNERSHIP')
-            require(not os.statvfs(parent).f_flag & os.ST_NOEXEC, 'SOURCE')
-        with closure_check('destination_create'):
-            self.root = Path(tempfile.mkdtemp(prefix='evote-election-code-', dir=parent))
-            self.records, self.digests, self.closed = {self.root: identity(self.root)}, {}, False
+        legacy_observation()
+        self.parent = ExecutionParent()
+        self.root = self.parent.path/'code'
+        self.records, self.digests, self.closed = {}, {}, False
         try:
+            with closure_check('destination_create'):
+                with trusted_directory(self.parent.path) as (fd,chain):
+                    require(chain == self.parent.chain, 'OWNERSHIP')
+                    os.mkdir('code',0o700,dir_fd=fd)
+                    self.records[self.root] = identity(self.root)
+            print('PASS guarded_full_election checkpoint=execution_parent',flush=True)
             with closure_check('source_inventory'):
                 tracked = subprocess.run(['git','-c','safe.directory='+str(ROOT),'ls-files','-z'],
                     cwd=ROOT,capture_output=True,check=True).stdout.decode().split('\0')
@@ -216,6 +331,7 @@ class ExecutionClosure:
                     if path.is_dir(): os.chmod(path, 0o555)
             with closure_check('closure_verify'):
                 self.verify()
+            print('PASS guarded_full_election checkpoint=source_staged',flush=True)
         except BaseException as primary:
             try: self.close()
             except BaseException as cleanup:
@@ -244,7 +360,7 @@ class ExecutionClosure:
         with closure_check('service_access'):
             result = subprocess.run([str(self.root/'python/bin/python3'),'-I','-S','-B','-c',
                 "import os,sys;sys.path[:0]=sys.argv[1:3];"
-                "sys.exit(3) if os.geteuid()==0 or os.getgroups() or not os.access('../signer',os.X_OK) else None;"
+                "sys.exit(3) if os.geteuid()==0 or os.getgroups() or os.access('../..',os.R_OK|os.X_OK) or os.access('../..',os.W_OK) or not os.access('../signer',os.X_OK) else None;"
                 "import ssl,psycopg,uvicorn,cryptography;from scripts.voting_tally_auth import BoundIssuance;"
                 "from scripts.guarded_election_services import worker",
                 str(self.root/'site'),str(self.root/'source')],
@@ -290,7 +406,9 @@ class ExecutionClosure:
 
     def ownership(self):
         authorize()
-        require(not self.closed and self.root.parent == Path('/opt'), 'OWNERSHIP')
+        with closure_check('parent_identity'):
+            self.parent.verify()
+            require(not self.closed and self.root == self.parent.path/'code', 'OWNERSHIP')
         children = {}
         for path in self.records:
             if path != self.root: children.setdefault(path.parent,set()).add(path)
@@ -312,13 +430,19 @@ class ExecutionClosure:
     def close(self):
         if self.closed: return
         with closure_check('closure_cleanup'):
+            if not self.records:
+                self.parent.remove()
+                self.closed = True
+                return
             self.ownership()
-        for path in self.records:
-            if path.is_dir(): os.chmod(path, 0o700)
-        for path in reversed(tuple(self.records)):
-            if path.is_dir(): path.rmdir()
-            else: path.unlink()
-        self.closed = True
+            for path in self.records:
+                if path.is_dir(): os.chmod(path, 0o700)
+            for path in reversed(tuple(self.records)):
+                require(identity(path)==self.records[path], 'OWNERSHIP')
+                if path.is_dir(): path.rmdir()
+                else: path.unlink()
+            self.parent.remove()
+            self.closed = True
 
 
 class Applications:
@@ -338,8 +462,18 @@ class Applications:
                 self.accounts[service] = account.pw_uid, account.pw_gid
             require(len({v[0] for v in self.accounts.values()}) == len(self.accounts)
                 and len({v[1] for v in self.accounts.values()}) == len(self.accounts), 'OWNERSHIP')
+        closure.parent.grant_traversal(self.accounts)
         for uid,gid in self.accounts.values():
             closure.probe(uid,gid)
+        with closure_check('service_access'):
+            nobody = pwd.getpwnam('nobody')
+            require(nobody.pw_uid > 0 and nobody.pw_uid not in {u for u,_ in self.accounts.values()}, 'OWNERSHIP')
+            denied = subprocess.run(['/usr/bin/test','-x',str(closure.parent.path)],
+                user=nobody.pw_uid,group=nobody.pw_gid,extra_groups=[],cwd='/',
+                env={'LANG':'C'},stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,timeout=10)
+            require(denied.returncode==1, 'OWNERSHIP')
+        print('PASS guarded_full_election checkpoint=service_access',flush=True)
         self.children = {}; self.responses = {}; self.ready_slots = set()
         self.closed = False; self.close_failure = None
         require(Path(journal).is_absolute() and not Path(journal).is_symlink()

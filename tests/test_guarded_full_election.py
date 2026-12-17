@@ -821,7 +821,7 @@ def test_incomplete_source_read(tmp_path,monkeypatch):
 def test_native_closure_copy_verify_and_partial_cleanup(tmp_path,monkeypatch):
     import os,stat
     # The non-root pytest runner owns only this fixture. Production identity
-    # and /opt checks run separately in the hosted controller.
+    # and execution-parent checks run separately in the hosted controller.
     source=tmp_path/'public'
     source.write_bytes(b'fixture')
     os.utime(source,(1,2))
@@ -832,7 +832,8 @@ def test_native_closure_copy_verify_and_partial_cleanup(tmp_path,monkeypatch):
     folder.symlink_to(tmp_path,target_is_directory=True)
     with pytest.raises(OSError):services.read_source(folder/'public')
     closure=object.__new__(services.ExecutionClosure)
-    closure.root=tmp_path/'owned'
+    closure.parent=SimpleNamespace(path=tmp_path,verify=Mock(),remove=Mock())
+    closure.root=tmp_path/'code'
     closure.root.mkdir()
     def owned(path):
         info=path.lstat()
@@ -840,7 +841,6 @@ def test_native_closure_copy_verify_and_partial_cleanup(tmp_path,monkeypatch):
         return info.st_dev,info.st_ino,stat.S_IFMT(info.st_mode)
     monkeypatch.setattr(services,'identity',owned)
     monkeypatch.setattr(services,'authorize',lambda:None)
-    monkeypatch.setattr(services,'Path',lambda name:tmp_path if name=='/opt' else Path(name))
     closure.records={closure.root:owned(closure.root)}
     closure.digests={};closure.closed=False
     target=closure.root/'worker'
@@ -930,3 +930,146 @@ def test_account_failure_diagnostic_is_bounded(monkeypatch,capsys):
     assert gate.main()==1
     output=capsys.readouterr().out
     assert 'predicate=accounts' in output and 'SECRET_CANARY' not in output
+
+
+@pytest.mark.parametrize('uid,mode,ancestor,code',[
+    (0,0o40755,False,None),(0,0o40710,False,None),
+    (1,0o40755,False,'parent_owner'),(0,0o40775,False,'parent_permissions'),
+    (0,0o40757,False,'parent_permissions'),(1,0o40755,True,'unsafe_ancestor'),
+    (0,0o41777,True,'unsafe_ancestor'),(0,0o120777,True,'parent_symlink'),
+    (0,0o120777,False,'parent_symlink'),(0,0o100755,False,'parent_owner'),
+])
+def test_execution_directory_policy(uid,mode,ancestor,code):
+    info=SimpleNamespace(st_uid=uid,st_mode=mode)
+    if code is None:
+        services.check_directory(info,ancestor=ancestor)
+    else:
+        with pytest.raises(policy.ReviewRefused) as caught:
+            services.check_directory(info,ancestor=ancestor)
+        assert caught.value.closure_check==code
+
+
+@pytest.mark.parametrize('failure',[None,'noexec','replacement','ancestor','link'])
+def test_descriptor_walk_closes_all_handles(monkeypatch,failure):
+    from pathlib import PurePosixPath
+    from contextlib import ExitStack
+    from types import SimpleNamespace as NS
+    real=services.os
+    info=NS(st_uid=0,st_mode=0o40755,st_dev=1,st_ino=5)
+    handles=[]
+    def lookup(part,*,dir_fd,follow_symlinks):
+        assert not follow_symlinks
+        if part=='var' and failure=='ancestor':return NS(st_uid=777,st_mode=0o40755)
+        if part=='lib' and failure=='link':return NS(st_uid=0,st_mode=0o120777)
+        return info
+    def opened(part,flags,*,dir_fd):
+        assert flags & 16 and flags & 32
+        assert dir_fd==(handles[-1] if handles else None)
+        handles.append(len(handles)+10)
+        return handles[-1]
+    def close(fd):assert handles.pop()==fd
+    monkeypatch.setattr(services,'os',NS(O_RDONLY=0,O_DIRECTORY=16,O_NOFOLLOW=32,ST_NOEXEC=8,
+        stat=lookup,open=opened,close=close,fstatvfs=lambda fd:NS(f_flag=8 if failure=='noexec' else 0),
+        fstat=lambda fd:NS(st_uid=0,st_mode=0o40755,st_dev=1,
+                           st_ino=6 if failure=='replacement' and fd==12 else 5)))
+    def walk():
+        with services.trusted_directory(PurePosixPath('/var/lib')) as (fd,chain):
+            assert fd==12 and len(chain)==3
+    if failure:
+        with pytest.raises(policy.ReviewRefused) as caught:walk()
+        assert caught.value.closure_check==dict(noexec='parent_noexec',replacement='parent_identity',
+            ancestor='unsafe_ancestor',link='parent_symlink')[failure]
+    else:walk()
+    assert handles==[]
+
+
+@pytest.mark.parametrize('mode',['collision','substitution','init_failure','repeat','extra'])
+def test_exclusive_parent_cleanup(monkeypatch,mode):
+    entries={}
+    current=[0]
+    @contextmanager
+    def walk(path):
+        if path==services.EXECUTION_BASE: yield 10,((1,1),)
+        else:yield 11,((1,1),(1,entries[path.name]))
+    def mkdir(name,permissions,*,dir_fd):
+        assert dir_fd==10 and permissions==0o700
+        if name in entries: raise FileExistsError()
+        current[0]+=1
+        entries[name]=current[0]
+    def remove(name,*,dir_fd):
+        assert dir_fd==10
+        if mode=='extra':raise OSError('not empty')
+        del entries[name]
+    monkeypatch.setattr(services,'authorize',lambda:None)
+    monkeypatch.setattr(services,'trusted_directory',walk)
+    monkeypatch.setattr(services,'os',SimpleNamespace(mkdir=mkdir,rmdir=remove,
+        stat=lambda name,**kw:SimpleNamespace(st_uid=0,st_dev=1,st_ino=entries[name],st_mode=0o40700),
+        fstat=lambda fd:SimpleNamespace(st_mode=0o40700),
+        listxattr=lambda fd:['system.posix_acl_default'] if mode=='init_failure' else []))
+    if mode=='init_failure':
+        with pytest.raises(policy.ReviewRefused):services.ExecutionParent()
+        assert not entries
+        return
+    parent=services.ExecutionParent()
+    if mode=='collision':
+        monkeypatch.setattr(services.secrets,'token_hex',lambda _:parent.name.removeprefix('evote-election-'))
+        with pytest.raises(FileExistsError) as caught:services.ExecutionParent()
+        assert caught.value.closure_check=='destination_create' and entries[parent.name]==1
+    elif mode=='substitution':
+        entries[parent.name]=9
+        with pytest.raises(policy.ReviewRefused):parent.verify()
+        with pytest.raises(policy.ReviewRefused) as caught:parent.remove()
+        assert caught.value.closure_check=='parent_cleanup' and entries[parent.name]==9
+    elif mode=='extra':
+        with pytest.raises(OSError):parent.remove()
+        assert entries[parent.name]==1
+    else:
+        parent.remove()
+        second=services.ExecutionParent()
+        assert second.path!=parent.path
+        with pytest.raises(KeyError):parent.remove()
+        second.remove()
+        assert not entries
+
+
+@pytest.mark.parametrize('bad',[None,'unexpected_user','writable','missing','mask'])
+def test_traversal_acl_exact_service_set(monkeypatch,bad):
+    parent=object.__new__(services.ExecutionParent)
+    parent.acl=None;parent.path=Path('fixture');parent.chain=((1,2),)
+    parent.verify=Mock()
+    accounts={s:(100+i,200+i) for i,s in enumerate(sorted(set(services.SLOTS.values())))}
+    @contextmanager
+    def walk(path):yield 11,parent.chain
+    def run(args,**kwargs):
+        assert kwargs['pass_fds']==(11,) and args[-1]=='/proc/self/fd/11'
+        if args[0].endswith('setfacl'):
+            run.entries=args[2].removeprefix('--set=').split(',')
+            assert run.entries[1:-3]==['user:'+str(uid)+':--x' for uid,gid in accounts.values()]
+            assert run.entries[-3:]==['group::---','mask::--x','other::---']
+            return
+        entries=list(run.entries)
+        if bad=='unexpected_user':entries.insert(1,'user:999:--x')
+        if bad=='writable':entries[-1]='other::rwx'
+        if bad=='missing':entries.pop(1)
+        if bad=='mask':entries[-2]='mask::r-x'
+        return SimpleNamespace(stdout='\n'.join(entries).encode())
+    monkeypatch.setattr(services,'trusted_directory',walk)
+    monkeypatch.setattr(services.subprocess,'run',run)
+    monkeypatch.setattr(services.os,'getxattr',lambda *_:b'fixture',raising=False)
+    if bad:
+        with pytest.raises(policy.ReviewRefused) as caught:parent.grant_traversal(accounts)
+        assert caught.value.closure_check=='parent_acl' and parent.acl is None
+    else:
+        parent.grant_traversal(accounts)
+        assert parent.acl==b'fixture'
+        with pytest.raises(policy.ReviewRefused):parent.grant_traversal(accounts)
+
+
+@pytest.mark.skipif(services.sys.platform!='linux',reason='Linux directory FD and mount semantics')
+def test_native_trusted_root_and_unsafe_ancestor(tmp_path):
+    import os
+    with services.trusted_directory(Path('/')) as (fd,chain):
+        assert chain==(services.directory_id(os.fstat(fd)),)
+    with pytest.raises(policy.ReviewRefused) as caught:
+        with services.trusted_directory(tmp_path):pytest.fail('unsafe temporary ancestor accepted')
+    assert caught.value.closure_check=='unsafe_ancestor'
