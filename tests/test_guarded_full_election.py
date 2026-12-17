@@ -29,6 +29,7 @@ ROOT = Path(__file__).resolve().parents[1]
     'ra_configuration','service_ra_a','voter_authentication'])
 def test_post_finalize_failure_retains_operation_and_redacts_cleanup(monkeypatch,capsys,stage):
     primary=KeyError('PRIVATE_TOKEN_BODY_SQL')
+    primary.binding_check='eligibility_a'
     primary.cleanup_failures=(RuntimeError('PRIVATE_CLEANUP_KEY'),)
     monkeypatch.setattr('sys.argv',['gate','--node','unused','--signer','unused'])
     monkeypatch.setattr(gate,'authorize',lambda:None)
@@ -42,6 +43,7 @@ def test_post_finalize_failure_retains_operation_and_redacts_cleanup(monkeypatch
     output=capsys.readouterr().out
     assert 'stage='+stage+' category=unexpected_error' in output
     assert 'exception_kind=key_error' in output and 'cleanup_failure=true' in output
+    assert 'binding_check=eligibility_a' in output
     assert 'PRIVATE' not in output and 'PASS' not in output
 
 
@@ -576,6 +578,49 @@ def test_creation_contract(materials,monkeypatch,capsys,scenario,keyset,bad):
 def test_bad_creation_inputs_before_io(scenario,key):
     with pytest.raises(AssertionError):
         gate.guard.create_election(None,None,None,None,None,scenario,None,{'synthetic-local':{}},[],keyset_id=key)
+
+
+@pytest.mark.parametrize('changed',[True,False])
+@pytest.mark.parametrize('eligible',[True,False])
+def test_binding_checks_eligibility_state_not_change_flag(materials,changed,eligible):
+    from unittest.mock import MagicMock
+    from uuid import UUID
+    from backend.crypto.credential_protocol import canonical_manifest
+    from crypto_interop.gate import make_manifest,signed_bundle
+    plan=policy.new_plan()
+    keys=gate.public_keyset(plan,gate.Custody.public_inventory(materials))['synthetic-local']
+    manifest=make_manifest(keys['ra_key'],keys['tally_key'])
+    for name in ('ra_key','tally_key'):manifest[name]=deepcopy(keys[name])
+    bundle=signed_bundle(manifest,gate.private_key(service_package(materials,'admin'),'manifest_signing'))
+    setup=MagicMock()
+    conn=setup.return_value.__enter__.return_value
+    def execute(sql,params=None):
+        if sql.startswith('SET LOCAL ROLE'):return Mock()
+        if 'manifest_bytes' in sql:row=(canonical_manifest(manifest),gate.b64decode(bundle['signature'],64))
+        elif 'set_voter_eligibility' in sql:row=(changed,)
+        else:
+            assert 'FROM ra.voter_eligibility' in sql
+            row=(eligible,)
+        return Mock(fetchone=lambda:row)
+    conn.execute.side_effect=execute
+    if eligible:
+        assert gate.bind_election(plan,materials,bundle,setup)==UUID(manifest['election_id'])
+    else:
+        with pytest.raises(policy.ReviewRefused):gate.bind_election(plan,materials,bundle,setup)
+    assert conn.execute.call_args_list[0].args==('SET LOCAL ROLE ra_owner',)
+    setup.return_value.__exit__.assert_called_once()
+    if not eligible:
+        assert setup.return_value.__exit__.call_args.args[-3] is policy.ReviewRefused
+
+
+def test_binding_diagnostics_preserve_inner_failure():
+    from scripts.local_demo_runtime import binding_check
+    primary=policy.ReviewRefused('IDENTITY')
+    with pytest.raises(policy.ReviewRefused) as caught:
+        with binding_check('commit'):
+            with binding_check('eligibility_a'):raise primary
+    assert caught.value is primary and primary.binding_check=='eligibility_a'
+    assert gate.exception_kind(primary)=='review_refused'
 
 
 def test_guarded_publisher_still_requires_reconcile():

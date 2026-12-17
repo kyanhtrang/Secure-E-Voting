@@ -4,7 +4,7 @@ This file is NOT executed by the offline preflight or by importing the project.
 Every mutation requires its own interactive plan-bound confirmation. Container,
 volume, VM and SSH creation/removal are deliberately outside this controller.
 """
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import Path
 import stat
@@ -129,20 +129,46 @@ def mirror_evidence(source, destination, tally_uid, publisher_gid):
             stream.write(raw); stream.flush(); os.fsync(stream.fileno())
 
 
+BINDING_CHECKS = frozenset({'manifest','keyset','setup','role','stored_bundle',
+    'eligibility_a','eligibility_b','commit'})
+
+
+@contextmanager
+def binding_check(name):
+    require(name in BINDING_CHECKS, 'CONFIG')
+    try: yield
+    except BaseException as error:
+        if getattr(error,'binding_check',None) not in BINDING_CHECKS:
+            error.binding_check = name
+        raise
+
+
 def bind_election(plan, payload, bundle, setup):
     """Separate trusted fixture operation; no election/accepted ballot is seeded."""
-    manifest,_ = verify_manifest(bundle,b64decode(payload['keys']['manifest_signing']['pin'],32),bundle['manifest']['election_id'])
-    approved = public_keyset(plan,Custody.public_inventory(payload))['synthetic-local']
-    require(manifest['ra_key'] == approved['ra_key'] and manifest['tally_key'] == approved['tally_key'], 'IDENTITY')
+    with binding_check('manifest'):
+        manifest,_ = verify_manifest(bundle,b64decode(payload['keys']['manifest_signing']['pin'],32),bundle['manifest']['election_id'])
+    with binding_check('keyset'):
+        approved = public_keyset(plan,Custody.public_inventory(payload))['synthetic-local']
+        require(manifest['ra_key'] == approved['ra_key'] and manifest['tally_key'] == approved['tally_key'], 'IDENTITY')
     election = UUID(manifest['election_id'])
-    with setup() as conn:
-        conn.execute('SET LOCAL ROLE ra_owner')
-        row = conn.execute('SELECT manifest_bytes,signature FROM ra_admin.publications WHERE election_id=%s AND NOT closed',(election,)).fetchone()
-        import rfc8785
-        require(row is not None and bytes(row[0]) == rfc8785.dumps(manifest) and bytes(row[1]) == b64decode(bundle['signature'],64), 'IDENTITY')
-        for key in ('voter_a','voter_b'):
-            require(conn.execute('SELECT ra.set_voter_eligibility(%s,%s,true,%s)',
-                (UUID(plan['identifiers'][key]),election,UUID(plan['identifiers']['admin']))).fetchone() == (True,), 'IDENTITY')
+    with binding_check('commit'), ExitStack() as transaction:
+        with binding_check('setup'):
+            conn = transaction.enter_context(setup())
+        with binding_check('role'):
+            conn.execute('SET LOCAL ROLE ra_owner')
+        with binding_check('stored_bundle'):
+            row = conn.execute('SELECT manifest_bytes,signature FROM ra_admin.publications WHERE election_id=%s AND NOT closed',(election,)).fetchone()
+            import rfc8785
+            require(row is not None and bytes(row[0]) == rfc8785.dumps(manifest) and bytes(row[1]) == b64decode(bundle['signature'],64), 'IDENTITY')
+        for key,check in (('voter_a','eligibility_a'),('voter_b','eligibility_b')):
+            with binding_check(check):
+                voter = UUID(plan['identifiers'][key])
+                changed = conn.execute('SELECT ra.set_voter_eligibility(%s,%s,true,%s)',
+                    (voter,election,UUID(plan['identifiers']['admin']))).fetchone()
+                # RPC reports a mutation, not eligibility: repeated grants return false.
+                require(changed in ((True,),(False,)) and type(changed[0]) is bool, 'IDENTITY')
+                require(conn.execute('SELECT is_eligible FROM ra.voter_eligibility WHERE voter_id=%s AND election_id=%s',
+                    (voter,election)).fetchone() == (True,), 'IDENTITY')
     return election
 
 

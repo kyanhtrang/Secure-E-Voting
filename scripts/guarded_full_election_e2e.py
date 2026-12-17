@@ -28,7 +28,7 @@ from deployment.local_runtime_apps import key_ids, private_key, public_keyset
 from deployment.local_runtime_custody import _materials, service_package, Custody
 from scripts import guarded_local_runtime_ci as guarded, full_election_e2e as full
 from scripts.guarded_election_services import Applications, ExecutionClosure, authorize, closure_check, CLOSURE_CHECKS
-from scripts.local_demo_runtime import bind_election, mirror_evidence
+from scripts.local_demo_runtime import BINDING_CHECKS, bind_election, mirror_evidence
 
 journey, guard, real = full.journey, full.guard, full.real
 STAGES = full.STAGES | {'execution_closure','applications','transport_denials','guarded_connections',
@@ -52,7 +52,7 @@ def operation(state, stage):
 
 def exception_kind(error):
     # Exact types only: never emit exception messages, subclass names or arguments.
-    return {KeyError:'key_error',TypeError:'type_error',ValueError:'value_error',
+    return {ReviewRefused:'review_refused',KeyError:'key_error',TypeError:'type_error',ValueError:'value_error',
         AttributeError:'attribute_error',OSError:'os_error',RuntimeError:'runtime_error',
         AssertionError:'assertion_error',TimeoutError:'timeout_error'}.get(type(error),'other')
 
@@ -344,6 +344,8 @@ def main():
         return 0
     except BaseException as error:
         suffix = ' exception_kind='+exception_kind(error)
+        binding = getattr(error,'binding_check',None)
+        if isinstance(binding,str) and binding in BINDING_CHECKS: suffix += ' binding_check='+binding
         if getattr(error,'cleanup_failures',()): suffix += ' cleanup_failure=true'
         if len(getattr(error,'failures',())) > 1: suffix += ' multiple_failures=true'
         if getattr(error,'preserve_resources',False): suffix += ' resources_preserved=true'
