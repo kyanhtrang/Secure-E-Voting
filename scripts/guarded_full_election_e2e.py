@@ -27,7 +27,7 @@ from deployment.local_demo_policy import ROLE_DATABASE, ReviewRefused, require, 
 from deployment.local_runtime_apps import key_ids, private_key, public_keyset
 from deployment.local_runtime_custody import _materials, service_package, Custody
 from scripts import guarded_local_runtime_ci as guarded, full_election_e2e as full
-from scripts.guarded_election_services import Applications, ExecutionClosure, authorize
+from scripts.guarded_election_services import Applications, ExecutionClosure, authorize, closure_check, CLOSURE_CHECKS
 from scripts.local_demo_runtime import bind_election, mirror_evidence
 
 journey, guard, real = full.journey, full.guard, full.real
@@ -79,9 +79,11 @@ def application_resources(plan, transport, signer):
     closure = ExecutionClosure(plan,signer)
     directory = None; apps = None
     try:
-        directory = tempfile.TemporaryDirectory(prefix='evote-election-private-',dir='/run')
-        os.chmod(directory.name,0o711)
-        apps = Applications(plan,transport,closure,Path(directory.name)/'children.jsonl')
+        with closure_check('private_directory'):
+            directory = tempfile.TemporaryDirectory(prefix='evote-election-private-',dir='/run')
+            os.chmod(directory.name,0o711)
+        with closure_check('private_journal'):
+            apps = Applications(plan,transport,closure,Path(directory.name)/'children.jsonl')
         yield closure,Path(directory.name),apps
     finally:
         primary = sys.exc_info()[1]
@@ -318,6 +320,8 @@ def main():
         suffix = ' cleanup_failure=true' if getattr(error,'cleanup_failures',()) else ''
         if len(getattr(error,'failures',())) > 1: suffix += ' multiple_failures=true'
         if getattr(error,'preserve_resources',False): suffix += ' resources_preserved=true'
+        code = getattr(error,'closure_check',None)
+        if isinstance(code,str) and code in CLOSURE_CHECKS: suffix += ' predicate='+code
         if state[0] == 'preflight': print(guarded.failure(resource_state,error)+suffix,flush=True)
         else:
             label = state[0] if state[0] in STAGES else 'preflight'

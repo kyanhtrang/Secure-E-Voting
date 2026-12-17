@@ -133,42 +133,127 @@ def authorize():
     safe_environment()
 
 
+CLOSURE_CHECKS = frozenset({
+    'source_validation','source_inventory','source_copy','source_binding',
+    'destination_parent','destination_create','destination_permissions',
+    'interpreter','stdlib','dependencies','shared_library','native_signer',
+    'ownership','permissions','digest','accounts','service_access','runtime_imports',
+    'private_directory','private_journal','closure_verify','closure_cleanup',
+})
+
+
+@contextmanager
+def closure_check(code):
+    require(code in CLOSURE_CHECKS)
+    try:
+        yield
+    except BaseException as error:
+        previous = getattr(error,'closure_check',None)
+        if not isinstance(previous,str) or previous not in CLOSURE_CHECKS:
+            error.closure_check = code
+        raise
+
+
+def source_identity(info):
+    # st_mode includes type and permissions. Windows ctime is creation time;
+    # retain it too. Only atime can legitimately change as a result of reading.
+    return (info.st_dev,info.st_ino,info.st_mode,info.st_uid,info.st_gid,
+            info.st_nlink,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
+
+
+def read_source(source):
+    info = source.lstat()
+    require(stat.S_ISREG(info.st_mode) and not source.is_symlink() and info.st_nlink == 1
+            and 0 <= info.st_size <= 64*1024*1024, 'SOURCE')
+    expected = source_identity(info)
+    # Linux is the only execution target. Resolve each directory without
+    # following links; the Windows branch supports offline fixture tests only.
+    with ExitStack() as stack:
+        if os.name == 'posix':
+            require(source.is_absolute(), 'SOURCE')
+            parent = None
+            for part in source.parts[:-1]:
+                parent = os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=parent)
+                stack.callback(os.close,parent)
+            fd = os.open(source.name,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK,dir_fd=parent)
+        else:
+            fd = os.open(source,os.O_RDONLY|os.O_BINARY)
+        stream = stack.enter_context(os.fdopen(fd,'rb'))
+        require(source_identity(os.fstat(fd)) == expected, 'SOURCE')
+        raw = stream.read(info.st_size+1)
+        require(len(raw) == info.st_size and source_identity(os.fstat(fd)) == expected
+                and source_identity(source.lstat()) == expected, 'SOURCE')
+        return raw
+
+
 class ExecutionClosure:
     """Exact root-owned public files outside runner home; no recursive removal."""
     def __init__(self, plan, signer):
-        authorize(); validate_plan(plan)
+        with closure_check('source_validation'):
+            authorize(); validate_plan(plan)
         parent = Path('/opt')
-        require(parent.stat().st_uid == 0 and not parent.stat().st_mode & 0o022, 'OWNERSHIP')
-        require(not os.statvfs(parent).f_flag & os.ST_NOEXEC, 'SOURCE')
-        self.root = Path(tempfile.mkdtemp(prefix='evote-election-code-', dir=parent))
-        self.records, self.digests, self.closed = {self.root: identity(self.root)}, {}, False
+        with closure_check('destination_parent'):
+            require(stat.S_ISDIR(parent.lstat().st_mode) and parent.stat().st_uid == 0
+                    and not parent.stat().st_mode & 0o022, 'OWNERSHIP')
+            require(not os.statvfs(parent).f_flag & os.ST_NOEXEC, 'SOURCE')
+        with closure_check('destination_create'):
+            self.root = Path(tempfile.mkdtemp(prefix='evote-election-code-', dir=parent))
+            self.records, self.digests, self.closed = {self.root: identity(self.root)}, {}, False
         try:
-            # Only public program files: explicitly bound policy inputs and Python
-            # modules in these four source trees. Never copy arbitrary checkout
-            # contents, .git, .env, reports, custody, evidence or a user home.
-            # The root controller reads the runner-owned checkout. Trust only
-            # this already source-bound path for this one Git read, never '*'.
-            tracked = subprocess.run(['git','-c','safe.directory='+str(ROOT),'ls-files','-z'],
-                cwd=ROOT,capture_output=True,check=True).stdout.decode().split('\0')
-            for source in sorted(public_sources(tracked)):
-                self.copy(source, self.root/'source'/source.relative_to(ROOT))
-            validate_plan(plan)
-            # A relocatable copy of the pinned public Python runtime, stdlib,
-            # locked installed packages and native signer; no inherited PYTHONPATH.
-            self.copy(Path(sys.executable).resolve(), self.root/'python/bin/python3', executable=True)
-            stdlib = Path(sysconfig.get_path('stdlib'))
-            self.tree(stdlib, self.root/'python/lib/python3.11', exclude={'site-packages','__pycache__'})
-            self.tree(Path(sysconfig.get_path('purelib')), self.root/'site', exclude={'__pycache__'})
-            library = Path(sys.base_prefix)/'lib'/sysconfig.get_config_var('LDLIBRARY')
-            for name in {library.name, library.resolve().name}:
-                self.copy(library.resolve(), self.root/'python/lib'/name)
-            self.copy(Path(signer), self.root/'signer', executable=True)
-            for path in reversed(tuple(self.records)):
-                if path.is_dir(): os.chmod(path, 0o555)
-            self.verify()
-        except BaseException:
-            self.close()
+            with closure_check('source_inventory'):
+                tracked = subprocess.run(['git','-c','safe.directory='+str(ROOT),'ls-files','-z'],
+                    cwd=ROOT,capture_output=True,check=True).stdout.decode().split('\0')
+                sources = sorted(public_sources(tracked))
+            with closure_check('source_copy'):
+                for source in sources:
+                    self.copy(source, self.root/'source'/source.relative_to(ROOT))
+            with closure_check('source_binding'):
+                validate_plan(plan)
+                validate_plan(plan,root=self.root/'source')
+            self.stage_runtime(signer)
+            with closure_check('destination_permissions'):
+                for path in reversed(tuple(self.records)):
+                    if path.is_dir(): os.chmod(path, 0o555)
+            with closure_check('closure_verify'):
+                self.verify()
+        except BaseException as primary:
+            try: self.close()
+            except BaseException as cleanup:
+                primary.cleanup_failures = (cleanup,)
             raise
+
+    def stage_runtime(self, signer):
+        with closure_check('interpreter'):
+            self.copy(Path(sys.executable).resolve(strict=True), self.root/'python/bin/python3', executable=True)
+        with closure_check('stdlib'):
+            self.tree(Path(sysconfig.get_path('stdlib')), self.root/'python/lib/python3.11',
+                      exclude={'site-packages','__pycache__'})
+        with closure_check('dependencies'):
+            self.tree(Path(sysconfig.get_path('purelib')), self.root/'site', exclude={'__pycache__'})
+        with closure_check('shared_library'):
+            library = Path(sys.base_prefix)/'lib'/sysconfig.get_config_var('LDLIBRARY')
+            resolved = library.resolve(strict=True)
+            require(resolved.parent == library.parent.resolve(strict=True), 'SOURCE')
+            for name in {library.name, resolved.name}:
+                self.copy(resolved, self.root/'python/lib'/name)
+        with closure_check('native_signer'):
+            self.copy(Path(signer), self.root/'signer', executable=True)
+
+    def probe(self, uid, gid):
+        # No package, credentials, listener or broker is passed to the probe.
+        with closure_check('service_access'):
+            result = subprocess.run([str(self.root/'python/bin/python3'),'-I','-S','-B','-c',
+                "import os,sys;sys.path[:0]=sys.argv[1:3];"
+                "sys.exit(3) if os.geteuid()==0 or os.getgroups() or not os.access('../signer',os.X_OK) else None;"
+                "import ssl,psycopg,uvicorn,cryptography;from scripts.voting_tally_auth import BoundIssuance;"
+                "from scripts.guarded_election_services import worker",
+                str(self.root/'site'),str(self.root/'source')],
+                cwd=self.root/'source',env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'},
+                user=uid,group=gid,extra_groups=[],umask=0o077,stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=30,check=False)
+            require(result.returncode != 3, 'OWNERSHIP')
+        with closure_check('runtime_imports'):
+            require(result.returncode == 0, 'SOURCE')
 
     def directory(self, path):
         if path in self.records: return
@@ -176,18 +261,23 @@ class ExecutionClosure:
         path.mkdir(mode=0o700); self.records[path] = identity(path)
 
     def copy(self, source, target, *, executable=False):
-        info = source.lstat()
-        require(stat.S_ISREG(info.st_mode) and not source.is_symlink() and info.st_nlink == 1
-            and info.st_size <= 64*1024*1024, 'SOURCE')
-        raw = source.read_bytes()
-        require(source.lstat() == info, 'SOURCE')
+        raw = read_source(source)
+        digest = hashlib.sha256(raw).digest()
+        mode = 0o555 if executable else 0o444
         self.directory(target.parent)
-        fd = os.open(target, os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, 'wb') as stream:
-            stream.write(raw); stream.flush(); os.fsync(stream.fileno())
-        os.chmod(target, 0o555 if executable else 0o444)
-        self.records[target] = identity(target)
-        self.digests[target] = (hashlib.sha256(raw).digest(), 0o555 if executable else 0o444)
+        fd = os.open(target, os.O_RDWR|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, 'w+b') as stream:
+            info = os.fstat(fd)
+            created = info.st_dev,info.st_ino,stat.S_IFMT(info.st_mode)
+            self.records[target] = created
+            require(identity(target) == created, 'OWNERSHIP')
+            require(stream.write(raw) == len(raw), 'SOURCE')
+            stream.flush(); os.fsync(fd)
+            os.fchmod(fd, mode)
+            stream.seek(0)
+            require(hashlib.sha256(stream.read(len(raw)+1)).digest() == digest, 'SOURCE')
+            require(identity(target) == created, 'OWNERSHIP')
+        self.digests[target] = digest, mode
 
     def tree(self, source, target, *, exclude):
         require(not source.is_symlink() and source.is_dir(), 'SOURCE')
@@ -210,15 +300,19 @@ class ExecutionClosure:
                 require(set(path.iterdir()) == children.get(path,set()), 'OWNERSHIP')
 
     def verify(self):
-        self.ownership()
-        for path in self.records:
-            require(stat.S_IMODE(path.stat().st_mode) == (self.digests[path][1] if path in self.digests else 0o555), 'OWNERSHIP')
-        for path, (digest, _mode) in self.digests.items():
-            require(hashlib.sha256(path.read_bytes()).digest() == digest, 'SOURCE')
+        with closure_check('ownership'):
+            self.ownership()
+        with closure_check('permissions'):
+            for path in self.records:
+                require(stat.S_IMODE(path.stat().st_mode) == (self.digests[path][1] if path in self.digests else 0o555), 'OWNERSHIP')
+        with closure_check('digest'):
+            for path, (digest, _mode) in self.digests.items():
+                require(hashlib.sha256(read_source(path)).digest() == digest, 'SOURCE')
 
     def close(self):
         if self.closed: return
-        self.ownership()
+        with closure_check('closure_cleanup'):
+            self.ownership()
         for path in self.records:
             if path.is_dir(): os.chmod(path, 0o700)
         for path in reversed(tuple(self.records)):
@@ -231,18 +325,21 @@ class Applications:
     """No adoption, numeric-PID signalling, Docker access or shared credentials."""
     def __init__(self, plan, transport, closure, journal):
         authorize(); validate_plan(plan); closure.verify()
-        import pwd, grp
-        self.plan, self.containers, self.closure = plan, transport, closure
-        self.accounts = {}
-        for service in set(SLOTS.values()):
-            account = pwd.getpwnam('evote_'+service)
-            require(account.pw_uid > 0 and account.pw_gid > 0 and account.pw_dir == '/nonexistent'
-                and account.pw_shell == '/usr/sbin/nologin'
-                and grp.getgrgid(account.pw_gid).gr_name not in {'docker','sudo','adm'}
-                and not any(account.pw_name in group.gr_mem for group in grp.getgrall()), 'OWNERSHIP')
-            self.accounts[service] = account.pw_uid, account.pw_gid
-        require(len({v[0] for v in self.accounts.values()}) == len(self.accounts)
-            and len({v[1] for v in self.accounts.values()}) == len(self.accounts), 'OWNERSHIP')
+        with closure_check('accounts'):
+            import pwd, grp
+            self.plan, self.containers, self.closure = plan, transport, closure
+            self.accounts = {}
+            for service in set(SLOTS.values()):
+                account = pwd.getpwnam('evote_'+service)
+                require(account.pw_uid > 0 and account.pw_gid > 0 and account.pw_dir == '/nonexistent'
+                    and account.pw_shell == '/usr/sbin/nologin'
+                    and grp.getgrgid(account.pw_gid).gr_name not in {'docker','sudo','adm'}
+                    and not any(account.pw_name in group.gr_mem for group in grp.getgrall()), 'OWNERSHIP')
+                self.accounts[service] = account.pw_uid, account.pw_gid
+            require(len({v[0] for v in self.accounts.values()}) == len(self.accounts)
+                and len({v[1] for v in self.accounts.values()}) == len(self.accounts), 'OWNERSHIP')
+        for uid,gid in self.accounts.values():
+            closure.probe(uid,gid)
         self.children = {}; self.responses = {}; self.ready_slots = set()
         self.closed = False; self.close_failure = None
         require(Path(journal).is_absolute() and not Path(journal).is_symlink()

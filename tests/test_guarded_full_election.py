@@ -757,3 +757,176 @@ def test_unverified_transition_is_terminal(mode):
     with pytest.raises(policy.ReviewRefused):pub.prepare(election,raw,None,None,None,actor)
     with pytest.raises(policy.ReviewRefused):pub.reconcile(election,digest,original==2,actor)
     with pytest.raises(policy.ReviewRefused):pub.verify_complete()
+
+
+def test_read_source_allows_only_atime_drift(tmp_path,monkeypatch):
+    source=tmp_path/'public.py'
+    source.write_bytes(b'public')
+    original=Path.lstat
+    def observed(path):
+        info=original(path)
+        if path!=source:return info
+        # Simulate the second observation on noatime / Windows volumes too.
+        observed.calls+=1
+        if observed.calls==1:return info
+        return SimpleNamespace(**{k:getattr(info,k) for k in dir(info) if k.startswith('st_') and
+            k not in ('st_atime','st_atime_ns')},st_atime=1,st_atime_ns=1000000000)
+    observed.calls=0
+    monkeypatch.setattr(Path,'lstat',observed)
+    assert services.read_source(source)==b'public'
+    assert observed.calls>=2  # is_symlink also calls lstat on some platforms
+
+
+@pytest.mark.parametrize('field',['st_dev','st_ino','st_mode','st_uid','st_gid','st_nlink',
+                                  'st_size','st_mtime_ns','st_ctime_ns'])
+def test_descriptor_drift_during_read(tmp_path,monkeypatch,field):
+    source=tmp_path/'module.py'
+    source.write_bytes(b'fixture')
+    original=services.os.fstat
+    def changed(fd):
+        info=original(fd)
+        if info.st_ino!=source.stat().st_ino:return info
+        changed.calls+=1
+        if changed.calls==1:return info
+        fields={k:getattr(info,k) for k in dir(info) if k.startswith('st_')}
+        fields[field]+=1
+        return SimpleNamespace(**fields)
+    changed.calls=0
+    monkeypatch.setattr(services.os,'fstat',changed)
+    with pytest.raises(policy.ReviewRefused):services.read_source(source)
+    assert changed.calls==2
+
+
+def test_real_hard_link_is_refused(tmp_path):
+    source=tmp_path/'public'
+    source.write_bytes(b'data')
+    alias=tmp_path/'alias'
+    alias.hardlink_to(source)
+    with pytest.raises(policy.ReviewRefused):services.read_source(source)
+
+
+def test_incomplete_source_read(tmp_path,monkeypatch):
+    source=tmp_path/'short'
+    source.write_bytes(b'complete')
+    original=services.os.fdopen
+    def shortened(fd,*args):
+        stream=original(fd,*args)
+        stream.read=lambda limit:b'short'
+        return stream
+    monkeypatch.setattr(services.os,'fdopen',shortened)
+    with pytest.raises(policy.ReviewRefused):services.read_source(source)
+
+
+@pytest.mark.skipif(services.sys.platform!='linux',reason='Linux no-follow, fchmod and directory descriptors')
+def test_native_closure_copy_verify_and_partial_cleanup(tmp_path,monkeypatch):
+    import os,stat
+    # The non-root pytest runner owns only this fixture. Production identity
+    # and /opt checks run separately in the hosted controller.
+    source=tmp_path/'public'
+    source.write_bytes(b'fixture')
+    os.utime(source,(1,2))
+    link=tmp_path/'link'
+    link.symlink_to(source)
+    with pytest.raises(policy.ReviewRefused):services.read_source(link)
+    folder=tmp_path/'folder'
+    folder.symlink_to(tmp_path,target_is_directory=True)
+    with pytest.raises(OSError):services.read_source(folder/'public')
+    closure=object.__new__(services.ExecutionClosure)
+    closure.root=tmp_path/'owned'
+    closure.root.mkdir()
+    def owned(path):
+        info=path.lstat()
+        assert info.st_uid==os.geteuid()
+        return info.st_dev,info.st_ino,stat.S_IFMT(info.st_mode)
+    monkeypatch.setattr(services,'identity',owned)
+    monkeypatch.setattr(services,'authorize',lambda:None)
+    monkeypatch.setattr(services,'Path',lambda name:tmp_path if name=='/opt' else Path(name))
+    closure.records={closure.root:owned(closure.root)}
+    closure.digests={};closure.closed=False
+    target=closure.root/'worker'
+    closure.copy(source,target,executable=True)
+    closure.root.chmod(0o555)
+    closure.verify()
+    target.chmod(0o600);target.write_bytes(b'changed');target.chmod(0o555)
+    with pytest.raises(policy.ReviewRefused) as caught:closure.verify()
+    assert caught.value.closure_check=='digest'
+    closure.root.chmod(0o700)
+    def truncate(fd):os.ftruncate(fd,1)
+    monkeypatch.setattr(os,'fsync',truncate)
+    with pytest.raises(policy.ReviewRefused):closure.copy(source,closure.root/'partial')
+    closure.close()
+    assert not closure.root.exists() and source.read_bytes()==b'fixture'
+
+
+@pytest.mark.parametrize('stage',['interpreter','stdlib','dependencies','shared_library','native_signer'])
+def test_runtime_staging_diagnostic(stage,tmp_path,monkeypatch,capsys):
+    closure=object.__new__(services.ExecutionClosure)
+    closure.root=tmp_path
+    lib=tmp_path/'lib';lib.mkdir()
+    (lib/'libpython.so').write_bytes(b'test')
+    monkeypatch.setattr(services.sys,'base_prefix',str(tmp_path))
+    monkeypatch.setattr(services.sysconfig,'get_config_var',lambda key:'libpython.so')
+    monkeypatch.setattr(services.sysconfig,'get_path',lambda key:str(tmp_path))
+    def stage_file(source,target,**kwargs):
+        if target.name==dict(interpreter='python3',stdlib='python3.11',dependencies='site',
+                             shared_library='libpython.so',native_signer='signer')[stage]:
+            raise PermissionError('/private/SECRET_CANARY')
+    closure.copy=closure.tree=stage_file
+    def run(node,signer,state,*,election_journey):
+        election_journey()
+    def election(node,signer,state):
+        state[0]='execution_closure'
+        closure.stage_runtime(signer)
+    monkeypatch.setattr(gate,'authorize',lambda:None)
+    monkeypatch.setattr(gate.guarded,'run',run)
+    monkeypatch.setattr(gate,'election',election)
+    monkeypatch.setattr('sys.argv',['gate','--node','unused','--signer','unused'])
+    assert gate.main()==1
+    output=capsys.readouterr().out
+    assert 'predicate='+stage in output and 'stage=execution_closure' in output
+    assert 'SECRET_CANARY' not in output and '/private' not in output
+
+
+@pytest.mark.parametrize('result,code',[(3,'service_access'),(1,'runtime_imports'),(127,'runtime_imports')])
+def test_probe_rejects_access_and_import_failures(result,code,tmp_path,monkeypatch):
+    closure=object.__new__(services.ExecutionClosure)
+    closure.root=tmp_path
+    run=Mock(return_value=SimpleNamespace(returncode=result))
+    monkeypatch.setattr(services.subprocess,'run',run)
+    with pytest.raises(policy.ReviewRefused) as caught:closure.probe(123,456)
+    assert caught.value.closure_check==code
+    args=run.call_args.kwargs
+    assert (args['user'],args['group'],args['extra_groups'])==(123,456,[])
+    assert args['stdin']==args['stdout']==args['stderr']==services.subprocess.DEVNULL
+
+
+def test_real_source_mutation_during_descriptor_read(tmp_path, monkeypatch):
+    source=tmp_path/'public'
+    source.write_bytes(b'original')
+    original=services.os.fdopen
+    def mutate(fd,*args):
+        stream=original(fd,*args)
+        read=stream.read
+        def racing_read(limit):
+            data=read(limit)
+            source.write_bytes(b'changed size')
+            return data
+        stream.read=racing_read
+        return stream
+    monkeypatch.setattr(services.os,'fdopen',mutate)
+    with pytest.raises(policy.ReviewRefused):services.read_source(source)
+
+
+def test_account_failure_diagnostic_is_bounded(monkeypatch,capsys):
+    def run(node,signer,state,*,election_journey):election_journey()
+    def election(node,signer,state):
+        state[0]='execution_closure'
+        with services.closure_check('private_journal'), services.closure_check('accounts'):
+            raise KeyError('SECRET_CANARY')
+    monkeypatch.setattr(gate,'authorize',lambda:None)
+    monkeypatch.setattr(gate.guarded,'run',run)
+    monkeypatch.setattr(gate,'election',election)
+    monkeypatch.setattr('sys.argv',['gate','--node','unused','--signer','unused'])
+    assert gate.main()==1
+    output=capsys.readouterr().out
+    assert 'predicate=accounts' in output and 'SECRET_CANARY' not in output
