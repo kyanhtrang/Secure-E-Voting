@@ -40,6 +40,20 @@ class LifecycleFailure(ReviewRefused):
         self.preserve_resources = preserve_resources
 
 
+TEARDOWN_OPERATIONS = frozenset({'shutdown','reader_completion','descriptor_release','journal',
+    'frontend_exit','browser_exit','public_release','applications','private_directory','execution_closure',
+    'live_identity','stop_request','stopping_frame','pidfd_signal','process_exit','stopped_frame','eof'})
+TEARDOWN_SLOTS = frozenset(SLOTS) | {'frontend','browser','controller'}
+
+
+def teardown_failure(error, slot, operation):
+    require(slot in TEARDOWN_SLOTS and operation in TEARDOWN_OPERATIONS, 'CONFIG')
+    error.teardown_slot = slot
+    if getattr(error,'teardown_operation',None) not in TEARDOWN_OPERATIONS:
+        error.teardown_operation = operation
+    return error
+
+
 class Transcript:
     """One reader per private child pipe. At most 24 protocol bytes + one probe."""
     def __init__(self, stream):
@@ -78,21 +92,30 @@ class Transcript:
 def shutdown(process, pidfd, ref, responses, *, ready=True):
     # A private request/ack is necessary: poll()+SIGTERM+returncode alone cannot
     # distinguish a clean premature exit racing with delivery of the signal.
-    require(process.poll() is None, 'LIFECYCLE')
-    require(observe(ref.profile,ref.service,process.pid) == ref, 'OWNERSHIP')
-    require(process.poll() is None, 'LIFECYCLE')
-    def stop():
-        process.stdin.write(b'STOP\n'); process.stdin.flush()
-    responses.request(1, stop)
-    frame = responses.get(timeout=25)
-    if not ready and frame == b'READY\n': frame = responses.get(timeout=25)
-    require(frame == b'STOPPING\n' and process.poll() is None, 'LIFECYCLE')
-    require(observe(ref.profile,ref.service,process.pid) == ref, 'OWNERSHIP')
-    responses.request(2, lambda: signal.pidfd_send_signal(pidfd,signal.SIGTERM))
-    require(process.wait(timeout=25) == 0, 'LIFECYCLE')
-    deadline = time.monotonic()+5
-    for expected in (b'STOPPED\n', b''):
-        require(responses.get(timeout=max(0,deadline-time.monotonic())) == expected, 'LIFECYCLE')
+    try:
+        phase = 'live_identity'
+        require(process.poll() is None, 'LIFECYCLE')
+        require(observe(ref.profile,ref.service,process.pid) == ref, 'OWNERSHIP')
+        require(process.poll() is None, 'LIFECYCLE')
+        def stop():
+            process.stdin.write(b'STOP\n'); process.stdin.flush()
+        phase = 'stop_request'
+        responses.request(1, stop)
+        phase = 'stopping_frame'
+        frame = responses.get(timeout=25)
+        if not ready and frame == b'READY\n': frame = responses.get(timeout=25)
+        require(frame == b'STOPPING\n' and process.poll() is None, 'LIFECYCLE')
+        require(observe(ref.profile,ref.service,process.pid) == ref, 'OWNERSHIP')
+        phase = 'pidfd_signal'
+        responses.request(2, lambda: signal.pidfd_send_signal(pidfd,signal.SIGTERM))
+        phase = 'process_exit'
+        require(process.wait(timeout=25) == 0, 'LIFECYCLE')
+        deadline = time.monotonic()+5
+        for expected in (b'STOPPED\n', b''):
+            phase = 'stopped_frame' if expected else 'eof'
+            require(responses.get(timeout=max(0,deadline-time.monotonic())) == expected, 'LIFECYCLE')
+    except BaseException as error:
+        raise teardown_failure(error,ref.service,phase)
 
 
 def public_sources(tracked):
@@ -547,7 +570,7 @@ class Applications:
             expected = False
             try:
                 shutdown(process,pidfd,ref,self.responses[slot],ready=slot in self.ready_slots); expected = True
-            except BaseException as error: failures.append(error)
+            except BaseException as error: failures.append(teardown_failure(error,slot,'shutdown'))
             # Only a reaped, exclusively created child may have its descriptors
             # released. Live/ambiguous children retain their pidfd and resources.
             try:
@@ -558,20 +581,20 @@ class Applications:
                 reader.join(timeout=1)
                 require(not reader.is_alive(), 'LIFECYCLE')
             except BaseException as error:
-                failures.append(error)
+                failures.append(teardown_failure(error,slot,'reader_completion'))
                 continue
             before = len(failures)
             for release in (process.stdin.close, process.stdout.close, lambda: os.close(pidfd)):
                 try: release()
-                except BaseException as error: failures.append(error)
+                except BaseException as error: failures.append(teardown_failure(error,slot,'descriptor_release'))
             try:
                 self.record('stopped' if expected and len(failures)==before else 'failed',ref)
-            except BaseException as error: failures.append(error)
+            except BaseException as error: failures.append(teardown_failure(error,slot,'journal'))
             if len(failures)==before:
                 del self.children[slot]; self.responses.pop(slot,None)
         if not self.children:
             try: self.registry.close()
-            except BaseException as error: failures.append(error)
+            except BaseException as error: failures.append(teardown_failure(error,'controller','journal'))
         if failures:
             self.close_failure = LifecycleFailure(failures,preserve_resources=bool(self.children))
             raise self.close_failure
@@ -609,8 +632,9 @@ class Applications:
             # Vite must remain alive until this context requests SIGTERM.
             failures = []
             frontend = str(ROOT/'frontend/node_modules/vite/bin/vite.js') in command
+            slot = 'frontend' if frontend else 'browser'
             premature = process.poll() is not None and (frontend or process.returncode != 0)
-            if premature: failures.append(ReviewRefused('LIFECYCLE'))
+            if premature: failures.append(teardown_failure(ReviewRefused('LIFECYCLE'),slot,slot+'_exit'))
             try:
                 if pidfd is None:
                     process.stdin.close(); process.wait(timeout=5)
@@ -619,22 +643,25 @@ class Applications:
                         require(observe(ref.profile,ref.service,process.pid) == ref, 'OWNERSHIP')
                         require(process.poll() is None, 'LIFECYCLE')
                         signal.pidfd_send_signal(pidfd,signal.SIGTERM)
-                        require(process.wait(timeout=25) in (0,-signal.SIGTERM), 'LIFECYCLE')
+                        # Pinned Vite handles SIGTERM and exits 128+signum.
+                        # Only after live identity verification and our pidfd signal.
+                        code = process.wait(timeout=25)
+                        require(code in (0,-signal.SIGTERM) or frontend and code==128+signal.SIGTERM, 'LIFECYCLE')
                     self.record('failed' if premature else 'stopped',ref)
                 else:
                     # No private configuration was sent before ownership was
                     # recorded. The exclusive pidfd cannot target a reused PID.
                     process.stdin.close()
                     signal.pidfd_send_signal(pidfd,signal.SIGTERM); process.wait(timeout=25)
-            except BaseException as error: failures.append(error)
+            except BaseException as error: failures.append(teardown_failure(error,slot,slot+'_exit'))
             preserve = process.poll() is None
             if not preserve:
                 for action in (process.stdin.close,process.stdout.close):
                     try: action()
-                    except BaseException as error: failures.append(error)
+                    except BaseException as error: failures.append(teardown_failure(error,slot,'public_release'))
                 if pidfd is not None:
                     try: os.close(pidfd)
-                    except BaseException as error: failures.append(error); preserve = True
+                    except BaseException as error: failures.append(teardown_failure(error,slot,'public_release')); preserve = True
             if failures:
                 failure = LifecycleFailure(failures,preserve_resources=preserve)
                 if primary is not None:

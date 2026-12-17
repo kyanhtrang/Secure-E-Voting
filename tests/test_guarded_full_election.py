@@ -24,6 +24,53 @@ from tests.test_voting_tally_e2e_safety import aggregate
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize('frontend,premature,code,accepted',[
+    (True,False,143,True),(True,True,143,False),(False,False,143,False),
+    (True,False,7,False),(True,False,0,True),(True,False,-15,True)])
+def test_public_shutdown_vite_signal_contract(monkeypatch,frontend,premature,code,accepted):
+    from unittest.mock import MagicMock
+    import sys
+    app=object.__new__(services.Applications)
+    app.plan={'identifiers':{'profile':'test'}};app.record=Mock()
+    ref=SimpleNamespace(uid=123,profile='test',service='web_a')
+    process=MagicMock(pid=321)
+    process.returncode=code if premature else None
+    process.poll.side_effect=lambda:process.returncode
+    def wait(**_):process.returncode=code;return code
+    process.wait.side_effect=wait
+    monkeypatch.setitem(sys.modules,'pwd',SimpleNamespace(getpwnam=lambda _:SimpleNamespace(pw_uid=123,pw_gid=124,pw_dir='/public')))
+    monkeypatch.setattr(services,'authorize',lambda:None)
+    monkeypatch.setattr(services,'observe',lambda *_:ref)
+    monkeypatch.setattr(services.subprocess,'Popen',lambda *a,**k:process)
+    monkeypatch.setattr(services.os,'pidfd_open',lambda _:99,raising=False)
+    close=Mock();send=Mock()
+    monkeypatch.setattr(services.os,'close',close)
+    monkeypatch.setattr(services.signal,'pidfd_send_signal',send,raising=False)
+    command=[str(ROOT/'node.exe'),str(ROOT/('frontend/node_modules/vite/bin/vite.js' if frontend else 'frontend/tests/real-voting-tally.mjs'))]
+    def run():
+        with app.public_child(command,cwd=ROOT/'frontend'):
+            if premature:process.returncode=code
+    # It must be alive at registration; premature exit occurs inside the context.
+    process.returncode=None
+    if accepted:run()
+    else:
+        with pytest.raises(services.LifecycleFailure):run()
+    if premature:send.assert_not_called()
+    else:send.assert_called_once_with(99,services.signal.SIGTERM)
+    close.assert_called_once_with(99)
+
+
+def test_nested_teardown_diagnostics_are_bounded_and_redacted(capsys):
+    primary=RuntimeError('PRIVATE_PRIMARY')
+    nested=services.teardown_failure(KeyError('PRIVATE_KEY'),'admin','reader_completion')
+    primary.cleanup_failures=(services.LifecycleFailure([nested]),)
+    nested.cleanup_failures=(primary,)
+    gate.teardown_diagnostics(primary)
+    output=capsys.readouterr().out
+    assert 'teardown_slot=admin operation=reader_completion relation=failures' in output
+    assert 'PRIVATE' not in output and output.count('teardown_slot=')==1
+
+
 @pytest.mark.parametrize('stage',['election_detail','bundle_extract','bundle_verify',
     'ra_election_binding','service_tally','tally_authentication','tally_authorization',
     'ra_configuration','service_ra_a','voter_authentication'])

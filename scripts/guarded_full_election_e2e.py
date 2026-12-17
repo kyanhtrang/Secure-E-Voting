@@ -28,6 +28,7 @@ from deployment.local_runtime_apps import key_ids, private_key, public_keyset
 from deployment.local_runtime_custody import _materials, service_package, Custody
 from scripts import guarded_local_runtime_ci as guarded, full_election_e2e as full
 from scripts.guarded_election_services import Applications, ExecutionClosure, authorize, closure_check, CLOSURE_CHECKS
+from scripts.guarded_election_services import TEARDOWN_SLOTS, TEARDOWN_OPERATIONS, teardown_failure
 from scripts.local_demo_runtime import BINDING_CHECKS, bind_election, mirror_evidence
 
 journey, guard, real = full.journey, full.guard, full.real
@@ -55,6 +56,21 @@ def exception_kind(error):
     return {ReviewRefused:'review_refused',KeyError:'key_error',TypeError:'type_error',ValueError:'value_error',
         AttributeError:'attribute_error',OSError:'os_error',RuntimeError:'runtime_error',
         AssertionError:'assertion_error',TimeoutError:'timeout_error'}.get(type(error),'other')
+
+
+def teardown_diagnostics(error):
+    pending, seen = [(error,'primary')], set()
+    while pending and len(seen)<32:
+        current, relation = pending.pop(0)
+        if id(current) in seen: continue
+        seen.add(id(current))
+        slot = getattr(current,'teardown_slot',None)
+        operation = getattr(current,'teardown_operation',None)
+        if isinstance(slot,str) and slot in TEARDOWN_SLOTS and isinstance(operation,str) and operation in TEARDOWN_OPERATIONS:
+            print('INFO guarded_full_election teardown_slot='+slot+' operation='+operation+
+                ' relation='+relation+' exception_kind='+exception_kind(current),flush=True)
+        for field in ('failures','cleanup_failures'):
+            pending.extend((child,field) for child in getattr(current,field,()) if isinstance(child,BaseException))
 
 
 @contextmanager
@@ -105,18 +121,24 @@ def application_resources(plan, transport, signer):
         primary = sys.exc_info()[1]
         cleanup = None
         try:
-            if apps is not None: apps.close()
+            if apps is not None:
+                apps.close()
+                print('PASS guarded_full_election checkpoint=application_shutdown',flush=True)
         except BaseException as error:
-            cleanup = error
+            cleanup = teardown_failure(error,'controller','applications')
         # Older/unclassified shutdown errors preserve resources by default.
         preserve = bool(getattr(primary,'preserve_resources',False)) or (
             cleanup is not None and getattr(cleanup,'preserve_resources',True))
         if preserve:
             if directory is not None: directory._finalizer.detach()
         else:
-            for action in ([directory.cleanup] if directory is not None else [])+[closure.close]:
-                try: action()
+            actions = ([(directory.cleanup,'private_directory')] if directory is not None else [])+[(closure.close,'execution_closure')]
+            for action, operation_name in actions:
+                try:
+                    action()
+                    print('PASS guarded_full_election checkpoint='+operation_name+'_cleanup',flush=True)
                 except BaseException as error:
+                    teardown_failure(error,'controller',operation_name)
                     if cleanup is None: cleanup = error
                     else: cleanup.cleanup_failures = (*getattr(cleanup,'cleanup_failures',()),error)
                     preserve = True
@@ -343,6 +365,7 @@ def main():
         print('PASS guarded_full_election checkpoint=complete',flush=True)
         return 0
     except BaseException as error:
+        teardown_diagnostics(error)
         suffix = ' exception_kind='+exception_kind(error)
         binding = getattr(error,'binding_check',None)
         if isinstance(binding,str) and binding in BINDING_CHECKS: suffix += ' binding_check='+binding
