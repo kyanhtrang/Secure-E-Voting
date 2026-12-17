@@ -24,6 +24,39 @@ from tests.test_voting_tally_e2e_safety import aggregate
 ROOT = Path(__file__).resolve().parents[1]
 
 
+@pytest.mark.parametrize('stage',['election_detail','bundle_extract','bundle_verify',
+    'ra_election_binding','service_tally','tally_authentication','tally_authorization',
+    'ra_configuration','service_ra_a','voter_authentication'])
+def test_post_finalize_failure_retains_operation_and_redacts_cleanup(monkeypatch,capsys,stage):
+    primary=KeyError('PRIVATE_TOKEN_BODY_SQL')
+    primary.cleanup_failures=(RuntimeError('PRIVATE_CLEANUP_KEY'),)
+    monkeypatch.setattr('sys.argv',['gate','--node','unused','--signer','unused'])
+    monkeypatch.setattr(gate,'authorize',lambda:None)
+    def run(*args,election_journey,**kwargs):
+        election_journey()
+    def election(node,signer,state):
+        with gate.operation(state,stage):raise primary
+    monkeypatch.setattr(gate.guarded,'run',run)
+    monkeypatch.setattr(gate,'election',election)
+    assert gate.main()==1
+    output=capsys.readouterr().out
+    assert 'stage='+stage+' category=unexpected_error' in output
+    assert 'exception_kind=key_error' in output and 'cleanup_failure=true' in output
+    assert 'PRIVATE' not in output and 'PASS' not in output
+
+
+def test_operation_only_marks_success_after_completion(capsys):
+    state=['admin_finalize']
+    with gate.operation(state,'bundle_verify'):
+        assert state==['bundle_verify']
+        assert capsys.readouterr().out==''
+    assert 'checkpoint=bundle_verify' in capsys.readouterr().out
+    with pytest.raises(policy.ReviewRefused):
+        with gate.operation(state,'PRIVATE_INVALID'):pytest.fail('invalid stage accepted')
+    class PrivateError(KeyError):pass
+    assert gate.exception_kind(PrivateError('PRIVATE'))=='other'
+
+
 def test_local_refusal_precedes_keys_processes_and_database(monkeypatch,capsys):
     monkeypatch.setattr('sys.argv',['gate','--node','unused','--signer','unused'])
     monkeypatch.delenv('GITHUB_ACTIONS',raising=False)

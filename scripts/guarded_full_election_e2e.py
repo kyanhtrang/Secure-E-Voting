@@ -33,12 +33,28 @@ from scripts.local_demo_runtime import bind_election, mirror_evidence
 journey, guard, real = full.journey, full.guard, full.real
 STAGES = full.STAGES | {'execution_closure','applications','transport_denials','guarded_connections',
     'service_admin','service_voting','service_tally','service_board','service_publisher','service_ra_a','service_ra_b',
-    'service_admin_outsider','service_tally_wrong'}
+    'service_admin_outsider','service_tally_wrong','election_detail','bundle_extract','bundle_verify',
+    'ra_election_binding','tally_authentication','tally_authorization','ra_configuration','voter_authentication'}
 
 
 def checkpoint(state, stage):
     require(stage in STAGES, 'CONFIG'); state[0] = stage
     print('PASS guarded_full_election checkpoint='+stage,flush=True)
+
+
+@contextmanager
+def operation(state, stage):
+    require(stage in STAGES, 'CONFIG')
+    state[0] = stage
+    yield
+    checkpoint(state,stage)
+
+
+def exception_kind(error):
+    # Exact types only: never emit exception messages, subclass names or arguments.
+    return {KeyError:'key_error',TypeError:'type_error',ValueError:'value_error',
+        AttributeError:'attribute_error',OSError:'os_error',RuntimeError:'runtime_error',
+        AssertionError:'assertion_error',TimeoutError:'timeout_error'}.get(type(error),'other')
 
 
 @contextmanager
@@ -192,22 +208,32 @@ def election(node, signer, state, **context):
         state[0] = 'admin_draft'
         election_id, base = guard.create_election(admin_origin,token,db,principal,voters[0],'accepted',
             pin,public_keyset(plan,public),state,keyset_id='synthetic-local')
-        detail = guard.http(admin_origin,base,200,token=token)
-        bundle = detail['bundle']; manifest,digest = verify_manifest(bundle,pin,str(election_id))
-        require(bind_election(plan,payload,bundle,setup('ra')) == election_id, 'IDENTITY')
+        with operation(state,'election_detail'):
+            detail = guard.http(admin_origin,base,200,token=token)
+        with operation(state,'bundle_extract'):
+            bundle = detail['bundle']
+        with operation(state,'bundle_verify'):
+            manifest,digest = verify_manifest(bundle,pin,str(election_id))
+        with operation(state,'ra_election_binding'):
+            require(bind_election(plan,payload,bundle,setup('ra')) == election_id, 'IDENTITY')
         tally_origin = start('tally',evidence_directory=str(evidence))
         tally_password = credentials['tally'].get_secret_value()
-        tally_token = journey.tally_http(tally_origin,'auth/login',200,
-            body={'username':payload['verifiers']['tally']['username'],'password':tally_password})['access_token']
-        journey.tally_http(tally_origin,'auth/me',401,token=token)
+        with operation(state,'tally_authentication'):
+            tally_token = journey.tally_http(tally_origin,'auth/login',200,
+                body={'username':payload['verifiers']['tally']['username'],'password':tally_password})['access_token']
+        with operation(state,'tally_authorization'):
+            journey.tally_http(tally_origin,'auth/me',401,token=token)
         path = 'elections/'+str(election_id)
         def start_ra(service):
+            with operation(state,'ra_configuration'):
+                signer_digest=hashlib.sha256((closure.root/'signer').read_bytes()).hexdigest()
             return start(service,election_bundle=bundle,signer=str(closure.root/'signer'),
-                signer_digest=hashlib.sha256((closure.root/'signer').read_bytes()).hexdigest())
+                signer_digest=signer_digest)
         first_ra = start_ra('ra_a')
-        probe = guard.http(first_ra,'/api/v1/ra/auth/login',200,method='POST',
-            data={'username':payload['verifiers']['voter_a']['username'],
-                  'password':credentials['voter_a'].get_secret_value()})['access_token']
+        with operation(state,'voter_authentication'):
+            probe = guard.http(first_ra,'/api/v1/ra/auth/login',200,method='POST',
+                data={'username':payload['verifiers']['voter_a']['username'],
+                      'password':credentials['voter_a'].get_secret_value()})['access_token']
         state[0] = 'open_interrupted'
         transitions = apps.start('admin_transitions',config('admin',election_bundle=bundle))
         guard.http(transitions,base+'/open',503,method='POST',data={},token=token)
@@ -317,7 +343,8 @@ def main():
         print('PASS guarded_full_election checkpoint=complete',flush=True)
         return 0
     except BaseException as error:
-        suffix = ' cleanup_failure=true' if getattr(error,'cleanup_failures',()) else ''
+        suffix = ' exception_kind='+exception_kind(error)
+        if getattr(error,'cleanup_failures',()): suffix += ' cleanup_failure=true'
         if len(getattr(error,'failures',())) > 1: suffix += ' multiple_failures=true'
         if getattr(error,'preserve_resources',False): suffix += ' resources_preserved=true'
         code = getattr(error,'closure_check',None)
