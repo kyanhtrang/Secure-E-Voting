@@ -1,0 +1,26 @@
+{
+  "approval": {
+    "plan_digest": "REPLACE_WITH_REVIEWED_PLAN_DIGEST",
+    "machine_id": "REPLACE_FROM_LIVE_GUEST",
+    "product_uuid": "REPLACE_FROM_LIVE_GUEST",
+    "boot_id": "REPLACE_AFTER_EACH_REVIEWED_BOOT",
+    "host_review": "APPROVED dedicated VM; no shares; no host DB forwarding; dedicated pinned SSH"
+  },
+  "containers": {"ra": null, "voting": null},
+  "accounts": {
+    "voting": [0, 0], "admin": [0, 0], "tally": [0, 0],
+    "publisher": [0, 0], "board": [0, 0], "ra_a": [0, 0], "ra_b": [0, 0],
+    "web_admin": [0, 0], "web_a": [0, 0], "web_b": [0, 0]
+  },
+  "relay_accounts": {"ra": [0, 0], "voting": [0, 0]},
+  "custody_directory": "/var/lib/evote/evote-local-REPLACE_WITH_PROFILE_HEX",
+  "registry_directory": "/var/lib/evote/registry",
+  "tally_evidence": "/var/lib/evote/tally-evidence",
+  "publisher_evidence": "/var/lib/evote/publisher-evidence",
+  "python": "/opt/evote/venv/bin/python",
+  "python_digest": "REPLACE_WITH_SHA256",
+  "node": "/opt/evote/node/bin/node",
+  "node_digest": "REPLACE_WITH_SHA256",
+  "signer": "/opt/evote/bin/ra-credential-signer",
+  "signer_digest": "REPLACE_WITH_SHA256"
+}

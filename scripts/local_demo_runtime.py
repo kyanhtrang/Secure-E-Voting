@@ -172,6 +172,67 @@ def bind_election(plan, payload, bundle, setup):
     return election
 
 
+def resume_election(plan, payload, bundle, ra_setup, voting_setup, *, initialize=False):
+    """Validate both retained stores under write-excluding locks; never repair state.
+
+    Initial eligibility is permitted only for the existing DRAFT/FROZEN phase.
+    Resume is read-only, including OPEN. Closed states do not start RA workers.
+    Reconcile through core UI before submitting a bundle; refusal shuts down.
+    """
+    from contextlib import nullcontext
+    from backend.crypto.credential_protocol import canonical_manifest
+    from backend.board.verification import Trust, decode, from_input, verify
+    manifest, digest = verify_manifest(bundle,b64decode(payload['keys']['manifest_signing']['pin'],32),bundle['manifest']['election_id'])
+    expected = public_keyset(plan,Custody.public_inventory(payload))['synthetic-local']
+    require(all(manifest[k] == expected[k] for k in ('ra_key','tally_key')), 'IDENTITY')
+    election = UUID(manifest['election_id']); raw = canonical_manifest(manifest)
+    sig = b64decode(bundle['signature'],64); hashed = bytes.fromhex(digest)
+    # Voting first matches Admin's lock order. Lock timeout refuses concurrent
+    # transitions; no claim of a distributed transaction or automatic repair.
+    with voting_setup() as voting, ra_setup() as ra:
+        voting.execute('SET LOCAL ROLE voting_owner')
+        voting.execute('LOCK TABLE voting.elections, voting_admin.controls, voting.election_configs, voting.tally_reports, voting.publications IN SHARE MODE')
+        ra.execute('SET LOCAL ROLE ra_owner')
+        ra.execute('LOCK TABLE ra_admin.publications, ra.credential_policies, ra.voter_eligibility IN SHARE ROW EXCLUSIVE MODE')
+        row = voting.execute('SELECT e.status,c.phase,c.ra_ready,e.election_config_digest,c.config_hash,c.manifest_bytes,f.config_bytes,f.config_digest,f.config_signature FROM voting.elections e JOIN voting_admin.controls c USING(election_id) JOIN voting.election_configs f USING(election_id) WHERE e.election_id=%s',(election,)).fetchone()
+        require(row is not None and len(row) == 9, 'IDENTITY')
+        state,phase,ready,*configuration = row
+        require(tuple(configuration) == (hashed,hashed,raw,raw,hashed,sig), 'IDENTITY')
+        require((state == 'DRAFT' and phase == 'FROZEN' and ready is False)
+            or (state in {'OPEN','CLOSED','TALLIED','PUBLISHED'} and phase == state and ready is True), 'LIFECYCLE')
+        publication = ra.execute('SELECT manifest_bytes,signature,config_hash,closed FROM ra_admin.publications WHERE election_id=%s',(election,)).fetchone()
+        closed = state in {'CLOSED','TALLIED','PUBLISHED'}
+        require(publication is not None and tuple(publication[:3]) == (raw,sig,hashed)
+            and publication[3] is closed, 'IDENTITY')
+        policy = ra.execute('SELECT manifest_bytes,manifest_signature,config_hash,issuance_enabled FROM ra.credential_policies WHERE election_id=%s',(election,)).fetchone()
+        require((state == 'DRAFT' and policy is None) or (state != 'DRAFT' and policy is not None
+            and tuple(policy[:3]) == (raw,sig,hashed) and policy[3] is (not closed)), 'LIFECYCLE')
+        if initialize:
+            require(state == 'DRAFT', 'LIFECYCLE')
+            bind_election(plan,payload,bundle,lambda:nullcontext(ra))
+        elif not closed:
+            for key in ('voter_a','voter_b'):
+                require(ra.execute('SELECT is_eligible FROM ra.voter_eligibility WHERE voter_id=%s AND election_id=%s',
+                    (UUID(plan['identifiers'][key]),election)).fetchone() == (True,), 'IDENTITY')
+        # Reuse the existing committed snapshot/report checks and public crypto
+        # verifier, rather than inventing weaker terminal-state evidence rules.
+        count = voting.execute('SELECT count(*) FROM voting.publications WHERE election_id=%s',(election,)).fetchone()
+        require(count == ((1,) if state == 'PUBLISHED' else (0,)), 'LIFECYCLE')
+        reports = voting.execute('SELECT count(*) FROM voting.tally_reports WHERE election_id=%s',(election,)).fetchone()
+        require(reports == ((1,) if state in {'TALLIED','PUBLISHED'} else (0,)), 'LIFECYCLE')
+        if state in {'TALLIED','PUBLISHED'}:
+            public = Custody.public_inventory(payload); ids = key_ids(plan)
+            trust = Trust(b64decode(public['manifest_signing']['pin'],32),b64decode(public['evidence_signing']['pin'],32),
+                ids['evidence'],b64decode(public['publication_signing']['pin'],32),ids['publication'])
+            value = voting.execute('SELECT voting_board._input(%s)',(election,)).fetchone()[0]
+            retained = verify(from_input(value,str(election)),str(election),trust,published=False)
+            if state == 'PUBLISHED':
+                published = voting.execute('SELECT voting_board.read_public(%s)',(election,)).fetchone()[0]
+                published = verify(decode(bytes(published)),str(election),trust)
+                require(all(published[k] == v for k,v in retained.items()), 'IDENTITY')
+    return state
+
+
 def run(plan, config, approval, containers, payload):
     registry = Path(config['registry_directory'])/('processes-'+uuid4().hex+'.jsonl')
     supervisor = Supervisor(plan,approval,containers,config['accounts'],registry,config['python'],config['python_digest'])
@@ -181,23 +242,28 @@ def run(plan, config, approval, containers, payload):
         start('voting'); start('admin'); start('tally',evidence_directory=config['tally_evidence'])
         start('publisher',evidence_directory=config['publisher_evidence']); start('board')
         start('web_admin',node=config['node'],node_digest=config['node_digest'])
-        print('READY core; create/finalize the synthetic election in Admin UI',flush=True)
+        print('READY core; create/finalize initially, or retain the original election on resume',flush=True)
         # Only a public signed bundle path is accepted, never bearer/payload/DSN.
         bundle_path = Path(input('Absolute reviewed public election bundle (.json): '))
         require(bundle_path.is_absolute() and bundle_path.name == 'local-election-bundle.json' and not bundle_path.is_symlink(), 'CONFIG')
         with bundle_path.open('rb') as stream: raw = stream.read(32769)
         require(len(raw) <= 32768, 'CONFIG'); bundle = strict_json(raw)
         supervisor.check_ready()
-        confirm('AUTHORIZE TWO SYNTHETIC VOTERS',plan)
+        mode = input('Type initialize for first FROZEN binding, or resume for retained state: ')
+        require(mode in {'initialize','resume'}, 'CONFIG')
+        confirm('AUTHORIZE TWO SYNTHETIC VOTERS' if mode == 'initialize' else 'VERIFY RETAINED ELECTION',plan)
         operator_material = Custody(config['custody_directory'],plan,approval).load(SecretStr(prompt('Custody passphrase for separate eligibility setup: ')))
         setup = setup_factory(plan,'ra',containers,SecretStr(operator_material['setup']['ra_migrator_login']))
+        voting_setup = setup_factory(plan,'voting',containers,SecretStr(operator_material['setup']['voting_migrator_login']))
         del operator_material
-        bind_election(plan,payload,bundle,setup); del setup
-        supervisor.ledger.bind_verified_election()
-        for service in ('ra_a','ra_b'):
-            start(service,signer=config['signer'],signer_digest=config['signer_digest'],election_bundle=bundle)
-        for service in ('web_a','web_b'): start(service,node=config['node'],node_digest=config['node_digest'])
-        print('READY voters; open/reconcile through Admin UI',flush=True)
+        state = resume_election(plan,payload,bundle,setup,voting_setup,initialize=mode == 'initialize')
+        del setup, voting_setup
+        if state in {'DRAFT','OPEN'}:
+            supervisor.ledger.bind_verified_election()
+            for service in ('ra_a','ra_b'):
+                start(service,signer=config['signer'],signer_digest=config['signer_digest'],election_bundle=bundle)
+            for service in ('web_a','web_b'): start(service,node=config['node'],node_digest=config['node_digest'])
+        print('READY retained state='+state+'; closed states have no RA/voter workers',flush=True)
         while True:
             action = input('Type sync-evidence after Tally, or stop: ')
             if action == 'stop': break
