@@ -58,6 +58,42 @@ def exception_kind(error):
         AssertionError:'assertion_error',TimeoutError:'timeout_error'}.get(type(error),'other')
 
 
+
+DIAGNOSTIC_OPERATIONS = frozenset({
+ 'browser_shutdown','frontend_shutdown','application_shutdown','snapshot_ra','snapshot_voting',
+ 'endpoints','evidence','relay_shutdown','historical_identity','candidate_identity','historical_plan',
+ 'runtime_contract','fixtures','custody','registry','generations','enrollment','preparation','activation',
+ 'boot_reapproval','rollback_target','rollback','restored_custody','relay_restart','sql_resource_compare',
+ 'evidence_compare','credentials','application_reinitialize','slot_restart','manager_cleanup'})
+
+class MaintenanceDiagnostics:
+    """Fixed public labels only; retain the first failure across cleanup."""
+    def __init__(self): self.first = None; self.secondary = []
+
+    @contextmanager
+    def operation(self, phase, operation):
+        require(phase in {'OPEN','CLOSED','TALLIED','PUBLISHED'} and operation in DIAGNOSTIC_OPERATIONS,'CONFIG')
+        try:
+            yield
+        except BaseException as error:
+            if self.first is None: self.first = (phase,operation,exception_kind(error))
+            elif len(self.secondary)<32: self.secondary.append((phase,operation,exception_kind(error)))
+            raise
+        else:
+            print('PASS guarded_maintenance phase='+phase+' operation='+operation,flush=True)
+
+    def call(self, phase, operation, function, *args, **kwargs):
+        with self.operation(phase,operation): return function(*args,**kwargs)
+
+    def report(self, error):
+        if self.first is not None:
+            phase,operation,kind = self.first
+            print('FAIL guarded_maintenance phase='+phase+' operation='+operation+' exception_kind='+kind,flush=True)
+        for phase,operation,kind in self.secondary:
+            print('INFO guarded_maintenance relation=secondary phase='+phase+' operation='+operation+' exception_kind='+kind,flush=True)
+        teardown_diagnostics(error)
+
+
 def teardown_diagnostics(error):
     pending, seen = [(error,'primary')], set()
     while pending and len(seen)<32:
@@ -322,7 +358,8 @@ def election(node, signer, state, *, maintenance=None, validation_assets=None, *
                 # Release browser/frontend processes before maintenance. This
                 # additional journey tests receipt recovery while OPEN; the
                 # unchanged default gate retains post-Tally browser recovery.
-                browsers.close(); fronts.close()
+                maintenance.diagnostics.call('OPEN','browser_shutdown',browsers.close)
+                maintenance.diagnostics.call('OPEN','frontend_shutdown',fronts.close)
                 retain('OPEN')
             state[0] = 'close_interrupted'
             guard.http(transitions,base+'/close',503,method='POST',data={},token=token)

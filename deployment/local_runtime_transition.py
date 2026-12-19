@@ -35,7 +35,8 @@ SOURCE_CHANGES = {'deployment/evote-local-demo-plan.json','deployment/local_demo
     'docs/52-reviewed-runtime-corrections.md',
     '.github/workflows/guarded-full-election-e2e.yml',
     'scripts/guarded_full_election_e2e.py','scripts/guarded_election_services.py',
-    'scripts/guarded_release_integration.py','tests/test_release_compatibility.py'}
+    'scripts/guarded_release_integration.py','tests/test_release_compatibility.py',
+    '.github/workflows/guarded-local-runtime.yml'}
 
 
 def release_changes(old,new):
