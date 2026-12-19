@@ -14,6 +14,8 @@ from uuid import UUID, uuid4
 BASE = 'bd15d7dd659208bb9a8df18806d32b2322da1666'
 ROOT = Path(__file__).resolve().parents[1]
 CODES = {'CONFIG','ENVIRONMENT','SOURCE','IDENTITY','OWNERSHIP','ROLE','ASSET_BOUNDARY','LIFECYCLE','APPROVAL_REQUIRED'}
+FRONTEND_FAILURES = frozenset({'config_loading','dependency_cache','premature_process_exit',
+    'readiness_timeout','listener_ownership','module_loading'})
 CONTAINER_POLICY_PREDICATES = frozenset({
     'policy_kind','policy_created_id','policy_database_spec','policy_observation','policy_network_name',
     'policy_container_id','policy_container_name','policy_image_reference','policy_labels',
@@ -91,6 +93,9 @@ SOURCE_FILES = (
     'deployment/local_runtime_database.py','deployment/local_runtime_boundary.py','deployment/local_runtime_voters.py',
     'deployment/local_runtime_custody.py','deployment/local_runtime_processes.py','deployment/local_runtime_apps.py',
     'deployment/local_runtime_worker.py','deployment/local_runtime_migrations.py','deployment/local_migrations/env.py',
+    'deployment/local_runtime_frontend.mjs',
+    'deployment/local_runtime_transition.py','scripts/local_demo_transition.py',
+    'scripts/guarded_release_integration.py',
     'deployment/local_runtime_setup.py','deployment/local_runtime_containers.py','scripts/local_demo_runtime.py','scripts/guarded_local_runtime_ci.py',
     'deployment/local_runtime_relay.py','deployment/local_runtime_relay_worker.py','deployment/hosted_relay_source.py',
     '.github/workflows/guarded-local-runtime.yml',

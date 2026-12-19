@@ -1,5 +1,10 @@
 # Ubuntu VM demonstration runbook
 
+**Managed generations:** execution provenance and reboot procedures are now in
+[document 52](52-reviewed-runtime-corrections.md). Do not run the legacy helper
+or manually edit boot approval on an enrolled generation; use the reviewed
+isolated/cache-free managed launcher and explicit BOOT authorization.
+
 Status: **preparation, not an executed deployment**. Commands below are future
 operator procedures, not authorization to provision. Baseline:
 `fd3b6f4927e9ae117622f1f35b0f8099fa764cd0`; this resume patch needs review and its
@@ -112,10 +117,12 @@ with `namei -l`, `find /opt/evote -xdev -perm /022 -ls`, and per-UID import and
 signer execution probes. Do not include group-writable Go download caches in the
 application tree. No runtime UID joins docker/sudo/adm.
 
-**Live prerequisite:** Vite currently launches against this immutable tree.
-Confirm its config/dependency caches work without source writes. If it refuses,
-stop and review an explicit cache/config-loader adaptation; do not chmod the
-checkout or dependencies writable. Hosted frontend execution is not proof here.
+The guarded frontend now uses Vite's **experimental runner config loader**
+(supported by pinned Vite 8.3.8), rather than bundling config to a file beside
+the immutable TypeScript config. Do not upgrade Vite without rerunning the real
+non-root frontend regression. Dependency optimization still writes generated
+browser modules: provision the private per-service caches below. No server
+config/executable is loaded from shared writable storage.
 
 ## 2. Identities and directories
 
@@ -135,6 +142,38 @@ Custody directory must **not exist** before initialization. It must be outside
 Git and named `evote-local-<profile UUID without hyphens>`. Do not create
 `/run/evote-no-docker-credentials`: the controller requires that path absent.
 The controller uses a fixed local Docker socket, never an ambient Docker context.
+
+After the plan's profile UUID is known, provision caches using its exact profile
+hex and the **existing** service accounts; never provision from an unreviewed
+arbitrary path. Run this only on the approved guest, not during assessment:
+
+```bash
+cd /opt/evote/app
+profile_hex=$(/opt/evote/venv/bin/python -c 'import json; from uuid import UUID; p=json.load(open("/var/lib/evote/review/evote-local-demo-plan.json")); print(UUID(p["identifiers"]["profile"]).hex)')
+cache_parent=/var/cache/evote-local-$profile_hex
+# Refuse existing/symlink paths; inspect an existing installation instead of
+# silently changing its owner or adopting old state.
+test ! -e "$cache_parent" && test ! -L "$cache_parent"
+install -d -o root -g root -m 0755 "$cache_parent"
+for service in web_admin web_a web_b; do
+  install -d -o "evote_$service" -g "evote_$service" -m 0700 "$cache_parent/$service"
+done
+namei -l "$cache_parent/web_admin"
+```
+
+Each frontend validates every ancestor using no-follow directory descriptors,
+requires root-owned non-writable ancestors and its own UID/GID 0700 leaf, then
+creates a fresh 0700 `run-<random>` cache. The three identities cannot read/write
+one another's cache. Config/public pins remain in the existing private pipe and
+allowlisted environment; no DB credentials or private keys enter these caches.
+`HOME=/nonexistent` is explicit, not inherited from the operator.
+
+Caches are retained on stop/failure and never automatically reused or recursively
+deleted by the root controller. They are disposable performance artifacts, not
+election recovery state; monitor disk use. For later cleanup, first stop owned
+frontends and independently review exact per-run paths and ownership. Do not
+use root recursive glob cleanup or add caches to the source tree. Cache paths
+are fixed from profile/service; the runtime contract has **no new field**.
 
 ## 3. Public plan and runtime contract
 
@@ -356,3 +395,112 @@ Offline public-plan preflight passed with execution_ready=false; whitespace
 checks passed. Only the example's source digest changed; identifiers were retained.
 No VM/SSH/database execution, deployment-secret generation, commit or push was
 performed. Existing reports, both stashes, main and the verified SHA were retained.
+
+## 9. Incremental upgrade of the existing 489af91 deployment
+
+**Do not execute this section automatically.** The actual VMware evidence at
+489af915698a0a2bd82c29ce836cd6f76ef383c6 establishes the config-bundle EACCES,
+clean shutdown and retained PostgreSQL containers. Runner-only startup additionally
+reproduced dependency-cache EACCES in an isolated Linux test: even index and main
+module HTTP200 did not establish a usable frontend.
+
+1. Keep the original checkout/toolchain, public plan/runtime contract, encrypted
+   custody, public pins, creation/process journals and evidence unchanged. Record
+   hashes and make a coordinated offline backup as above. Use the old controller
+   to stop applications/relays if running. The two PostgreSQL containers can stay
+   running; no bootstrap/migration/account recreation is required.
+2. Stage the reviewed patch separately, using existing root-owned dependencies
+   rebuilt from the **unchanged** locks for the target OS. No application package,
+   Node, npm or Vite version changes are required. Avoid modifying the old checkout
+   in place; it is the rollback execution tree. Example staging commands:
+
+```bash
+: "${REVIEWED_FIX_SHA:?set full reviewed published fix SHA; do not use 489af91}"
+git clone --branch feat/guarded-local-runtime \
+  https://github.com/kyanhtrang/Secure-E-Voting.git /opt/evote/app-next
+git -C /opt/evote/app-next checkout --detach "$REVIEWED_FIX_SHA"
+cd /opt/evote/app-next
+PATH=/opt/evote/node/bin:/usr/bin:/bin /opt/evote/node/bin/npm \
+  --prefix frontend ci --ignore-scripts
+chmod -R a+rX,go-w /opt/evote/app-next
+# Provision the three caches from section 2 using the ORIGINAL plan/profile.
+# Do not run the patched controller with the old plan yet.
+```
+
+3. **Compatibility gate:** runtime JSON schema and UID/GID, executable digest,
+   container IDs and evidence paths remain unchanged. The public plan's source
+   fingerprint **must change** because worker/supervisor/policy and the new JS
+   launcher changed. Merely copying the new example plan creates the wrong
+   profile. Editing only the old source_digest still changes the plan digest,
+   invalidates runtime approval and makes the existing encrypted custody's
+   authenticated plan binding fail. The bounded transition implementation in
+   [document 51](51-source-only-transition.md) requires independent review and
+   separate guest authorization. Do not bypass validation, regenerate custody,
+   keys or a deployment profile to force an upgrade.
+4. Therefore staging/cache provisioning is safe, but **activation on this retained
+   deployment is BLOCKED pending a separately authorized, reviewed plan/vault
+   transition preserving the identical payload/keys and original rollback vault**.
+   The subsequent transition implementation is for local synthetic validation;
+   no real custody transition or guest activation has been performed. Do not provide
+   credentials/passphrases to an agent. After such a ceremony, reapprove the new
+   plan digest in the runtime contract; retain all other observed identities.
+5. Only after that gate, use the reviewed patched tree's controller with the
+   reviewed transitioned plan/contract. Inspect first, then run; initial deployment
+   has no election yet, so finalize and initialize exactly once. Existing elections
+   use their original signed bundle and `resume`. Require all frontend READY
+   frames after index, main/app/CSS and actual optimized dependency probes.
+   Confirm the new `frontend=<category>` diagnostic if refused. Re-run the real
+   election/stop checklist; do not infer VMware success from WSL tests.
+
+Rollback: stop owned patched frontends/apps/relays before switching execution
+trees; do not stop/remove PostgreSQL unless separately intended. Retain all DB,
+custody and evidence state. While activation is blocked, rollback simply means
+continue using the untouched 489af91 tree and its original plan/runtime/vault;
+its frontend startup defect remains. If a later approved transition occurs,
+restore its matched old tree + old plan/approval + original vault together, and
+re-review the current boot identity. Do not roll back DBs, keys, eligibility or
+ballot/tombstone/evidence files just to roll back software. No destructive cache
+cleanup is needed for rollback.
+
+### Frontend fix validation boundary
+
+Real Linux coverage is opt-in via `EVOTE_FRONTEND_LINUX_NODE` and root execution
+in an isolated root-owned checkout with locked **Linux** dependencies. Example:
+
+```bash
+EVOTE_FRONTEND_LINUX_NODE=/opt/evote/node/bin/node \
+  /opt/evote/venv/bin/python -m pytest tests/test_guarded_frontend_startup.py -q
+```
+
+Run this only in an isolated test installation: the tests use unused numeric
+UID/GIDs 61001-61004 and freshly generated test profile/cache paths; they refuse
+existing UID entries, never use existing VM accounts/custody or touch SQL. They
+exercise actual non-root worker+Vite startup, optimized imports, CSS/app/main,
+Host denial, security headers, cross-UID denial, no source writes, no-follow
+cache refusals and graceful shutdown. Mocked diagnostics tests are separate.
+The pinned runner feature is experimental; successful config loading alone is
+not acceptance. Actual VMware upgrade, custody transition, browser interaction,
+complete election and reboot/restore for this patch remain **NOT RUN**.
+
+Recorded frontend-fix checks (not a VMware deployment claim):
+
+| Check | Result |
+|---|---|
+| Runner-only cold-cache reproduction under non-root on immutable Linux tree | Expected EACCES reproduced; regression PASS |
+| Focused Linux suite, including three real service UID/GID startup cases, cold-cache reproduction and seven cache-path refusals | 19 PASS, zero skips |
+| Windows relevant runtime/resume/policy/lifecycle/composition regressions | 393 PASS, 14 platform/opt-in skips (before adding the final Linux-only reproduction case) |
+| Locked frontend unit/component/crypto/proxy regressions | 167 PASS |
+| TypeScript check and production build | PASS; existing blindrsa crypto-externalization notice unchanged |
+| Offline public plan and whitespace checks | PASS, execution_ready=false |
+| Patched VMware run, custody transition, complete election/reboot/restore; new hosted CI | NOT RUN |
+
+Linux checks used an isolated existing Ubuntu24.04 WSL2 environment, Node24.22.3,
+npm11.19.1, Vite8.3.8, Python3.12.3 and locked Linux application dependencies.
+Workers/Node ran as three distinct unused non-root numeric UID/GIDs with empty
+supplementary groups; source was root-owned and non-writable to each. The test
+identities have no passwd entries, unlike the VM service accounts; an explicit
+HOME=/nonexistent avoids Node home lookup errors without giving a writable home.
+No actual VM credentials, custody, database or account was used. Test setup
+ownership/public-fixture errors were corrected before the successful run; they
+were not additional VMware defects. Existing production source permissions were
+not relaxed, dependency locks were not changed and no changes were pushed.

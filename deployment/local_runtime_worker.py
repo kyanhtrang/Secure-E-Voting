@@ -8,14 +8,61 @@ import stat
 import subprocess
 import sys
 import time
+import queue
+import re
+import threading
+from uuid import uuid4
 
 import httpx
 import uvicorn
 
 from backend.crypto.credential_protocol import strict_json
-from deployment.local_demo_policy import ROOT, ROLE_DATABASE, SERVICES, require, safe_environment, validate_plan
+from deployment.local_demo_policy import ROOT, ROLE_DATABASE, SERVICES, FRONTEND_FAILURES, require, safe_environment, validate_plan
 from deployment.local_runtime_apps import create_app, key_ids, validate_package
 from deployment.local_runtime_processes import BoundaryClient, verify_binary
+
+def frontend_cache(plan, service):
+    """Open every ancestor no-follow; create a fresh private run, never prune.
+
+    Provisioned service directory cannot be renamed by its service (parent is
+    root-owned). No config/executable is loaded from another identity's cache.
+    """
+    require(service in {'web_admin','web_a','web_b'} and os.geteuid() > 0, 'OWNERSHIP')
+    parent = Path('/var/cache')/('evote-local-'+plan['identifiers']['profile'].replace('-',''))
+    path = parent/service
+    fd = os.open('/',os.O_RDONLY|os.O_DIRECTORY)
+    try:
+        root = os.fstat(fd)
+        require(root.st_uid == 0 and not root.st_mode & 0o022, 'OWNERSHIP')
+        for index, part in enumerate(path.parts[1:]):
+            child = os.open(part,os.O_RDONLY|os.O_DIRECTORY|os.O_NOFOLLOW,dir_fd=fd)
+            os.close(fd); fd = child
+            value = os.fstat(fd)
+            if index == len(path.parts)-2:
+                require(value.st_uid == os.geteuid() and value.st_gid == os.getegid()
+                    and stat.S_IMODE(value.st_mode) == 0o700, 'OWNERSHIP')
+            else:
+                require(value.st_uid == 0 and not value.st_mode & 0o022, 'OWNERSHIP')
+        name = 'run-'+uuid4().hex
+        os.mkdir(name,0o700,dir_fd=fd)
+        return path/name
+    finally: os.close(fd)
+
+
+def frontend_modules(client, origin):
+    """Probe source transforms AND optimized imports; index HTTP200 is insufficient."""
+    main = client.get(origin+'/src/main.tsx')
+    if main.status_code != 200: return False
+    imports = re.findall(r'(?:from\s*|import\s*)[\"\'](/[^\"\']+)[\"\']',main.text)
+    dependencies = [path for path in imports if '/deps/' in path]
+    if not dependencies: return False
+    paths = ['/','/src/app.tsx','/src/styles.css',*dependencies]
+    if len(paths) > 32: return False
+    for path in paths:
+        if path.startswith('//') or len(path) > 2048: return False
+        response = client.get(origin+path)
+        if response.status_code != 200: return False
+    return True
 
 
 def validate_configuration(config, service):
@@ -40,7 +87,7 @@ def validate_configuration(config, service):
 def web_environment(plan, service, public):
     require(service in {'web_admin','web_a','web_b'}, 'ASSET_BOUNDARY')
     targets = plan['web_targets'][service]
-    env = dict(PATH='/usr/bin:/bin',LANG='C.UTF-8',VITE_MANIFEST_AUTHORITY_PIN=public['manifest_signing']['pin'])
+    env = dict(PATH='/usr/bin:/bin',LANG='C.UTF-8',HOME='/nonexistent',VITE_MANIFEST_AUTHORITY_PIN=public['manifest_signing']['pin'])
     if service == 'web_admin':
         env.update(VITE_ENABLE_ADMIN='true',VITE_ENABLE_TALLY='true',VITE_ENABLE_BOARD='true',VITE_ENABLE_PUBLICATION='true',
             ADMIN_DEMO_TARGET=targets['admin'],TALLY_DEMO_TARGET=targets['tally'],BOARD_DEMO_TARGET=targets['board'],
@@ -70,10 +117,37 @@ def web(config):
     binary = verify_binary(config['node'],config['node_digest'])
     require(not any((ROOT/'frontend').glob('.env*')) and not any(ROOT.glob('.env*')), 'ENVIRONMENT')
     port = SERVICES[service]['port']
-    process = subprocess.Popen([str(binary),str(ROOT/'frontend/node_modules/vite/bin/vite.js'),
-        '--mode','local-demo','--host','127.0.0.1','--port',str(port),'--strictPort'],cwd=ROOT/'frontend',
-        env=web_environment(plan,service,config['package']['public']),stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    try: cache = frontend_cache(plan,service)
+    except Exception:
+        print('REFUSED frontend_dependency_cache',flush=True)
+        raise
+    try:
+        process = subprocess.Popen([str(binary),str(ROOT/'deployment/local_runtime_frontend.mjs'),str(cache),str(port)],cwd=ROOT/'frontend',
+            env=web_environment(plan,service,config['package']['public']),stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
+    except OSError:
+        print('REFUSED frontend_premature_process_exit',flush=True)
+        raise
+    events = queue.Queue(maxsize=8)
+    def reader():
+        for _ in range(8):
+            line = process.stdout.readline(65)
+            if not line: break
+            if line == b'FRONTEND_LISTENING\n': events.put('listening')
+            else:
+                for category in FRONTEND_FAILURES:
+                    if line == ('REFUSED frontend_'+category+'\n').encode(): events.put(category)
+        # Unknown/oversized output is never relayed.
+    threading.Thread(target=reader,daemon=True).start()
+    def check_events():
+        while not events.empty():
+            event = events.get_nowait()
+            if event != 'listening':
+                error = RuntimeError('Frontend refused'); error.frontend_category = event
+                raise error
+        if process.poll() is not None:
+            error = RuntimeError('Frontend exited'); error.frontend_category = 'premature_process_exit'
+            raise error
     stopping = False
     def stop(_signum,_frame):
         nonlocal stopping
@@ -83,19 +157,33 @@ def web(config):
         with httpx.Client(trust_env=False,follow_redirects=False,timeout=1) as client:
             deadline = time.monotonic()+20
             while True:
-                require(process.poll() is None and not stopping and time.monotonic() < deadline, 'LIFECYCLE')
+                check_events()
+                if stopping or time.monotonic() >= deadline:
+                    error = RuntimeError('Frontend readiness'); error.frontend_category = 'readiness_timeout'
+                    raise error
                 try:
-                    response = client.get('http://127.0.0.1:'+str(port)+'/')
-                    if response.status_code == 200: break
+                    if frontend_modules(client,'http://127.0.0.1:'+str(port)): break
                 except httpx.TransportError: pass
                 time.sleep(0.05)
-        require(owns_listener(process.pid,port), 'OWNERSHIP')
+        check_events()
+        try: listener_owned = owns_listener(process.pid,port)
+        except OSError: listener_owned = False
+        if not listener_owned:
+            error = RuntimeError('Frontend listener'); error.frontend_category = 'listener_ownership'
+            raise error
         print('READY',flush=True)
-        while not stopping and process.poll() is None: time.sleep(0.1)
+        while not stopping:
+            check_events(); time.sleep(0.1)
         require(stopping, 'LIFECYCLE')
+    except Exception as error:
+        category = getattr(error,'frontend_category','module_loading')
+        if category not in FRONTEND_FAILURES: category = 'module_loading'
+        print('REFUSED frontend_'+category,flush=True)
+        raise
     finally:
         if process.poll() is None: process.terminate()
         process.wait(timeout=15)  # Owned child, never broad process group cleanup.
+        process.stdout.close()
 
 
 class ReadyServer(uvicorn.Server):

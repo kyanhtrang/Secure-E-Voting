@@ -22,6 +22,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.11.9"
@@ -87,6 +88,21 @@ jobs:
         run: |
           sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_TEMP \
             "$EVOTE_TEST_PYTHON" scripts/guarded_full_election_e2e.py \
+            --node "$(command -v node)" --signer "$RUNNER_TEMP/guarded-election-signer"
+          git diff --exit-code
+          git diff --check
+      - name: Explicit clean-export Linux integration (zero skips)
+        run: |
+          for service in web_admin web_a web_b; do
+            sudo -n useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "evote_$service"
+          done
+          sudo -n --preserve-env=GITHUB_ACTIONS,GITHUB_SHA,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_TEMP \
+            "$EVOTE_TEST_PYTHON" -B scripts/guarded_release_integration.py \
+            --node "$(command -v node)" --signer "$RUNNER_TEMP/guarded-election-signer" --linux-tests-only
+      - name: Retained PostgreSQL OPEN CLOSED TALLIED PUBLISHED maintenance
+        run: |
+          sudo -n --preserve-env=GITHUB_ACTIONS,GITHUB_SHA,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_TEMP \
+            "$EVOTE_TEST_PYTHON" -B scripts/guarded_release_integration.py \
             --node "$(command -v node)" --signer "$RUNNER_TEMP/guarded-election-signer"
           git diff --exit-code
           git diff --check

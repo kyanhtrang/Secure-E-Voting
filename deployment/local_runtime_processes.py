@@ -17,7 +17,7 @@ import sys
 import threading
 
 from deployment.local_demo_lifecycle import ProcessRef, StartupLedger
-from deployment.local_demo_policy import ROOT, ROLE_DATABASE, SERVICES, require
+from deployment.local_demo_policy import ROOT, ROLE_DATABASE, SERVICES, FRONTEND_FAILURES, require
 from deployment.local_runtime_boundary import verify_vm
 
 
@@ -118,7 +118,7 @@ class Supervisor:
         parent,child = socket.socketpair(); child.settimeout(15)
         process = None; pidfd = None; ref = None
         try:
-            process = subprocess.Popen([str(self.python),'-m','deployment.local_runtime_worker',service,str(child.fileno())],
+            process = subprocess.Popen([str(self.python),'-B','-m','deployment.local_runtime_worker',service,str(child.fileno())],
                 cwd=ROOT,env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8','PYTHONUNBUFFERED':'1'},
                 user=uid,group=gid,extra_groups=[],umask=0o077,pass_fds=(child.fileno(),),
                 stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,start_new_session=True)
@@ -137,7 +137,13 @@ class Supervisor:
                 try: response.put(process.stdout.readline(65))
                 except Exception: response.put(b'')
             threading.Thread(target=read_ready,daemon=True).start()
-            require(response.get(timeout=30) == b'READY\n' and process.poll() is None, 'LIFECYCLE')
+            frame = response.get(timeout=30)
+            if service.startswith('web_'):
+                # Only allow fixed child diagnostics, never arbitrary stdout.
+                for category in FRONTEND_FAILURES:
+                    if frame == ('REFUSED frontend_'+category+'\n').encode():
+                        print('REFUSED local_runtime frontend='+category,flush=True)
+            require(frame == b'READY\n' and process.poll() is None, 'LIFECYCLE')
             require(observe(self.ledger.profile,service,process.pid) == ref, 'OWNERSHIP')
             self.ledger.mark_ready(ref); self._record('ready',ref)
         except BaseException:

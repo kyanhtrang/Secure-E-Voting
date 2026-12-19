@@ -107,8 +107,8 @@ def transport_denials(transport, factories):
 
 
 @contextmanager
-def application_resources(plan, transport, signer):
-    closure = ExecutionClosure(plan,signer)
+def application_resources(plan, transport, signer, *, validation_assets=None):
+    closure = ExecutionClosure(plan,signer) if validation_assets is None else ExecutionClosure(plan,signer,validation_assets=validation_assets)
     directory = None; apps = None
     try:
         with closure_check('private_directory'):
@@ -186,7 +186,7 @@ class Publication(full.Publication):
         checkpoint(self.stage,'publisher_authorization')
 
 
-def election(node, signer, state, **context):
+def election(node, signer, state, *, maintenance=None, validation_assets=None, **context):
     authorize()
     plan, setup, factories, transport = (context[k] for k in ('plan','setup','factories','transport'))
     validate_plan(plan)
@@ -199,7 +199,8 @@ def election(node, signer, state, **context):
     with ExitStack() as resources:
         # Public code is sealed before any private material is generated.
         state[0] = 'execution_closure'
-        closure,directory,apps = resources.enter_context(application_resources(plan,transport,signer))
+        closure,directory,apps = resources.enter_context(application_resources(plan,transport,signer,validation_assets=validation_assets))
+        fronts = resources.enter_context(ExitStack())
         checkpoint(state,'execution_closure')
         state[0] = 'applications'
         evidence = directory/'tally'; evidence.mkdir(mode=0o700)
@@ -210,6 +211,7 @@ def election(node, signer, state, **context):
         payload = _materials(credentials)
         payload['passwords'] = {name:context['passwords'][name].get_secret_value() for name in ROLE_DATABASE}
         # Setup credentials remain exclusively in the trusted resource controller.
+        custody_setup = dict(payload['setup'])
         payload['setup'].clear()
         public = Custody.public_inventory(payload); pin = b64decode(public['manifest_signing']['pin'],32)
         snapshot_pin = b64decode(public['evidence_signing']['pin'],32)
@@ -294,13 +296,34 @@ def election(node, signer, state, **context):
                 publication.reject_voter(voter_token)
                 guard.http(admin_origin,'/api/v1/admin/elections',401,token=voter_token)
                 journey.tally_http(tally_origin,'auth/me',401,token=voter_token)
-                front = resources.enter_context(real.frontend(node,origin,voting_origin,pin,child_factory=apps.public_child))
+                front = fronts.enter_context(real.frontend(node,origin,voting_origin,pin,child_factory=apps.public_child))
                 state[0] = 'browser'
                 receipt = browsers.enter_context(journey.browser(node,dict(origin=front,username=username,password=password,
                     passphrase=secrets.token_urlsafe(48),election_id=str(election_id),candidate='AB'[index]),child_factory=apps.public_child))
                 require(receipt not in receipts, 'IDENTITY'); receipts.append(receipt)
                 journey.assert_ballots(db,election_id,voters[:index+1],receipts)
                 checkpoint(state,'accepted_first' if index == 0 else 'accepted_second')
+            def retain(phase):
+                nonlocal token,tally_token
+                if maintenance is None: return
+                maintenance(phase,plan=plan,payload=payload,custody_setup=custody_setup,apps=apps,closure=closure,
+                    directory=directory,setup=setup,factories=factories,transport=transport,evidence=evidence,mirror=mirror,
+                    passwords=context['passwords'])
+                # Normal reauthentication is OUTSIDE the maintenance snapshot.
+                token=guard.http(admin_origin,'/api/v1/admin/auth/login',200,method='POST',
+                    data={'username':payload['verifiers']['admin']['username'],'password':admin_password})['access_token']
+                publication.token=token
+                tally_token=journey.tally_http(tally_origin,'auth/login',200,body={
+                    'username':payload['verifiers']['tally']['username'],'password':tally_password})['access_token']
+                for index,(origin,_,voter,username,password) in enumerate(authenticated):
+                    bearer=guard.http(origin,'/api/v1/ra/auth/login',200,method='POST',data={'username':username,'password':password})['access_token']
+                    authenticated[index]=(origin,bearer,voter,username,password)
+            if maintenance is not None:
+                # Release browser/frontend processes before maintenance. This
+                # additional journey tests receipt recovery while OPEN; the
+                # unchanged default gate retains post-Tally browser recovery.
+                browsers.close(); fronts.close()
+                retain('OPEN')
             state[0] = 'close_interrupted'
             guard.http(transitions,base+'/close',503,method='POST',data={},token=token)
             guard.policy_state(db,election_id,'CLOSED',False,True)
@@ -310,11 +333,13 @@ def election(node, signer, state, **context):
             checkpoint(state,'close_interrupted')
             guard.http(transitions,base+'/close',200,method='POST',data={},token=token)
             guard.policy_state(db,election_id,'CLOSED',True,False); checkpoint(state,'close_reconciled')
+            retain('CLOSED')
             state[0] = 'tally'
             result = journey.tally_http(tally_origin,path+'/run',200,token=tally_token,body={})
             journey.verify_report(result,election_id,digest,manifest['candidates'],snapshot_pin,signing_key_id=key_ids(plan)['evidence'])
             journey.verify_database(db,election_id,result,snapshot_pin,evidence,signing_key_id=key_ids(plan)['evidence'])
             checkpoint(state,'tally'); checkpoint(state,'evidence')
+            retain('TALLIED')
             require(journey.tally_http(tally_origin,path+'/run',200,token=tally_token,body={}) == result
                 and journey.tally_http(tally_origin,path+'/report',200,token=tally_token) == result, 'IDENTITY')
             journey.verify_database(db,election_id,result,snapshot_pin,evidence,signing_key_id=key_ids(plan)['evidence'])
@@ -332,6 +357,7 @@ def election(node, signer, state, **context):
             checkpoint(state,'configuration_rejected')
             mirror_evidence(evidence,mirror,tally_uid,apps.accounts['publisher'][1])
             publication.finish(result,receipts,authenticated,operator,tally_token)
+            retain('PUBLISHED')
             state[0] = 'receipts'
         journey.assert_ballots(db,election_id,voters,receipts); checkpoint(state,'receipts')
         state[0] = 'acl'

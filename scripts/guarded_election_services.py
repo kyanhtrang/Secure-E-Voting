@@ -185,10 +185,10 @@ def source_identity(info):
             info.st_nlink,info.st_size,info.st_mtime_ns,info.st_ctime_ns)
 
 
-def read_source(source):
+def read_source(source, *, limit=64*1024*1024):
     info = source.lstat()
     require(stat.S_ISREG(info.st_mode) and not source.is_symlink() and info.st_nlink == 1
-            and 0 <= info.st_size <= 64*1024*1024, 'SOURCE')
+            and 0 <= info.st_size <= limit, 'SOURCE')
     expected = source_identity(info)
     # Linux is the only execution target. Resolve each directory without
     # following links; the Windows branch supports offline fixture tests only.
@@ -324,7 +324,7 @@ class ExecutionParent:
 
 class ExecutionClosure:
     """Exact root-owned public files outside runner home; no recursive removal."""
-    def __init__(self, plan, signer):
+    def __init__(self, plan, signer, *, validation_assets=None):
         with closure_check('source_validation'):
             authorize(); validate_plan(plan)
         legacy_observation()
@@ -349,6 +349,7 @@ class ExecutionClosure:
                 validate_plan(plan)
                 validate_plan(plan,root=self.root/'source')
             self.stage_runtime(signer)
+            if validation_assets is not None: validation_assets(self)
             with closure_check('destination_permissions'):
                 for path in reversed(tuple(self.records)):
                     if path.is_dir(): os.chmod(path, 0o555)
@@ -400,7 +401,10 @@ class ExecutionClosure:
         path.mkdir(mode=0o700); self.records[path] = identity(path)
 
     def copy(self, source, target, *, executable=False):
-        raw = read_source(source)
+        # Pinned Node24 is ~127MB; the explicit public validation node slot is
+        # bounded separately. All ordinary source/runtime files retain 64MB.
+        limit=256*1024*1024 if target == self.root/'node' and executable else 64*1024*1024
+        raw = read_source(source) if limit == 64*1024*1024 else read_source(source,limit=limit)
         digest = hashlib.sha256(raw).digest()
         mode = 0o555 if executable else 0o444
         self.directory(target.parent)
@@ -448,7 +452,9 @@ class ExecutionClosure:
                 require(stat.S_IMODE(path.stat().st_mode) == (self.digests[path][1] if path in self.digests else 0o555), 'OWNERSHIP')
         with closure_check('digest'):
             for path, (digest, _mode) in self.digests.items():
-                require(hashlib.sha256(read_source(path)).digest() == digest, 'SOURCE')
+                limit=256*1024*1024 if path == self.root/'node' else 64*1024*1024
+                raw=read_source(path) if limit == 64*1024*1024 else read_source(path,limit=limit)
+                require(hashlib.sha256(raw).digest() == digest, 'SOURCE')
 
     def close(self):
         if self.closed: return
@@ -470,8 +476,12 @@ class ExecutionClosure:
 
 class Applications:
     """No adoption, numeric-PID signalling, Docker access or shared credentials."""
-    def __init__(self, plan, transport, closure, journal):
+    def __init__(self, plan, transport, closure, journal, *, listen_ports=None):
         authorize(); validate_plan(plan); closure.verify()
+        self.listen_ports = {} if listen_ports is None else dict(listen_ports)
+        require(set(self.listen_ports) <= set(SLOTS) and all(type(port) is int and 0 < port < 65536
+            for port in self.listen_ports.values()) and len(set(self.listen_ports.values())) == len(self.listen_ports),'CONFIG')
+        self.launches = {}
         with closure_check('accounts'):
             import pwd, grp
             self.plan, self.containers, self.closure = plan, transport, closure
@@ -485,7 +495,12 @@ class Applications:
                 self.accounts[service] = account.pw_uid, account.pw_gid
             require(len({v[0] for v in self.accounts.values()}) == len(self.accounts)
                 and len({v[1] for v in self.accounts.values()}) == len(self.accounts), 'OWNERSHIP')
-        closure.parent.grant_traversal(self.accounts)
+        if closure.parent.acl is None:
+            closure.parent.grant_traversal(self.accounts)
+            closure.validation_accounts = dict(self.accounts)
+        else:
+            require(closure.validation_accounts == self.accounts,'OWNERSHIP')
+            closure.parent.verify()
         for uid,gid in self.accounts.values():
             closure.probe(uid,gid)
         with closure_check('service_access'):
@@ -518,7 +533,7 @@ class Applications:
             self.containers.verify(ROLE_DATABASE[role])
         uid, gid = self.accounts[service]
         parent, channel = socket.socketpair()
-        listener = socket.socket(); listener.bind(('127.0.0.1', 0)); listener.listen(64)
+        listener = socket.socket(); listener.bind(('127.0.0.1', self.listen_ports.get(slot,0))); listener.listen(64)
         raw = json.dumps(config, separators=(',',':')).encode()+b'\n'
         require(len(raw) <= 131072, 'CONFIG')
         process = pidfd = None
@@ -543,6 +558,8 @@ class Applications:
             self.ready_slots.add(slot)
             require(observe(ref.profile,service,process.pid) == ref, 'OWNERSHIP')
             self.record('ready', ref)
+            self.listen_ports[slot] = listener.getsockname()[1]
+            self.launches[slot] = config
             return 'http://127.0.0.1:'+str(listener.getsockname()[1])
         except BaseException as primary:
             try:
