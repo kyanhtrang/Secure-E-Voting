@@ -27,7 +27,7 @@ from deployment.local_demo_policy import ROLE_DATABASE, ReviewRefused, require, 
 from deployment.local_runtime_apps import key_ids, private_key, public_keyset
 from deployment.local_runtime_custody import _materials, service_package, Custody
 from scripts import guarded_local_runtime_ci as guarded, full_election_e2e as full
-from scripts.guarded_election_services import Applications, ExecutionClosure, authorize, closure_check, CLOSURE_CHECKS
+from scripts.guarded_election_services import Applications, ExecutionClosure, authorize, closure_check, CLOSURE_CHECKS, fixture_identity_preflight
 from scripts.guarded_election_services import TEARDOWN_SLOTS, TEARDOWN_OPERATIONS, teardown_failure
 from scripts.local_demo_runtime import BINDING_CHECKS, bind_election, mirror_evidence
 
@@ -236,6 +236,7 @@ def election(node, signer, state, *, maintenance=None, validation_assets=None, *
     authorize()
     plan, setup, factories, transport = (context[k] for k in ('plan','setup','factories','transport'))
     validate_plan(plan)
+    fixture_identity_preflight(plan,transport)
     checkpoint(state,'guarded_connections')
     db = real.Connections(lambda:fixture(setup,'ra'),factories['ra_auth_login'],factories['ra_issuance_login'],
         lambda:fixture(setup,'voting'),factories['voting_ballot_login'])

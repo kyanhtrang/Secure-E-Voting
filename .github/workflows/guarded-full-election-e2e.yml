@@ -81,9 +81,8 @@ jobs:
             sudo -n apt-get update -qq
             sudo -n apt-get install -y --no-install-recommends acl
           fi
-          for service in relay_ra relay_voting admin voting tally publisher board ra_a ra_b; do
-            sudo -n useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "evote_$service"
-          done
+          sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_TEMP \
+            "$EVOTE_TEST_PYTHON" -B -c 'from scripts.guarded_election_services import provision_fixture_accounts; raise SystemExit(provision_fixture_accounts())'
       - name: Complete guarded real election (not VM deployment)
         run: |
           sudo -n --preserve-env=GITHUB_ACTIONS,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_TEMP \
@@ -93,9 +92,6 @@ jobs:
           git diff --check
       - name: Explicit clean-export Linux integration (zero skips)
         run: |
-          for service in web_admin web_a web_b; do
-            sudo -n useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "evote_$service"
-          done
           sudo -n --preserve-env=GITHUB_ACTIONS,GITHUB_SHA,RUNNER_ENVIRONMENT,RUNNER_OS,RUNNER_TEMP \
             "$EVOTE_TEST_PYTHON" -B scripts/guarded_release_integration.py \
             --node "$(command -v node)" --signer "$RUNNER_TEMP/guarded-election-signer" --linux-tests-only

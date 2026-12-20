@@ -32,6 +32,197 @@ SLOTS = {name: name for name in ('admin','voting','tally','publisher','board','r
 SLOTS.update(admin_transitions='admin', admin_outsider='admin', tally_wrong='tally')
 
 
+
+FIXTURE_ROLES=('relay_ra','relay_voting','admin','voting','tally','publisher','board','ra_a','ra_b','web_admin','web_a','web_b')
+FIXTURE_POOL=range(30000,30256)  # Bounded selection pool, never proof of isolation.
+FIXTURE_RESERVED=set(range(61000,62200))|{0,101,999,65534}
+FIXTURE_IMAGE='postgres:18-bookworm@sha256:ece55f7868da684e400f82f1030a050718adbdd65c23aa500c486f6e2950dc0f'
+
+
+def fixture_unknown():raise ReviewRefused('IDENTITY')
+
+
+def fixture_map(raw,identity):
+    if type(raw) is not str:fixture_unknown()
+    try:
+        rows=[tuple(int(n) for n in row.split()) for row in raw.splitlines()]
+        if not rows or len(rows)>32 or any(len(r)!=3 or min(r)<0 or r[2]==0 for r in rows):fixture_unknown()
+        hits=[outside+identity-inside for inside,outside,count in rows if inside<=identity<inside+count]
+        if len(hits)!=1:fixture_unknown()
+        return hits[0]
+    except (ValueError,TypeError):fixture_unknown()
+
+
+def fixture_process(pid,proc=Path('/proc')):
+    def read(name):
+        with (proc/str(pid)/name).open('rb') as stream:
+            raw=stream.read(16385)
+        if len(raw)>16384:fixture_unknown()
+        return raw.decode('ascii')
+    def ticks():return int(read('stat').rsplit(')',1)[1].split()[19])
+    before=ticks();status=read('status')
+    def values(text,label):return {int(n) for n in next(v for v in text.splitlines() if v.startswith(label+':')).split()[1:]}
+    uids=values(status,'Uid')
+    primary_gids,supplementary_gids=values(status,'Gid'),values(status,'Groups')
+    gids=primary_gids|supplementary_gids
+    try:
+        maps=(read('uid_map'),read('gid_map'))
+        ns=tuple((proc/str(pid)/'ns'/name).stat().st_ino for name in ('pid','user'))
+        if (read('uid_map'),read('gid_map'))!=maps:fixture_unknown()
+        again=tuple((proc/str(pid)/'ns'/name).stat().st_ino for name in ('pid','user'))
+        if again!=ns:fixture_unknown()
+    except OSError:maps=None;ns=None
+    after=read('status');zombie=next(v for v in after.splitlines() if v.startswith('State:')).split()[1]=='Z'
+    if ticks()!=before or values(after,'Uid')!=uids or values(after,'Gid')!=primary_gids or values(after,'Groups')!=supplementary_gids:fixture_unknown()
+    if maps is None and not zombie:fixture_unknown()
+    return dict(start=before,uids=uids,gids=gids,primary_gids=primary_gids,supplementary_gids=supplementary_gids,maps=maps,ns=ns,zombie=zombie)
+
+
+
+def fixture_host_snapshot():
+    import pwd,grp
+    uids={p.pw_uid for p in pwd.getpwall()}|FIXTURE_RESERVED
+    gids={g.gr_gid for g in grp.getgrall()}|FIXTURE_RESERVED
+    ranges=[]
+    for filename in ('/etc/subuid','/etc/subgid'):
+        path=Path(filename)
+        if path.exists():
+            raw=path.read_text();require(len(raw)<=1000000,'IDENTITY')
+            for row in raw.splitlines():
+                if not row.strip():continue
+                parts=row.split(':');require(len(parts)==3,'IDENTITY')
+                start,count=int(parts[1]),int(parts[2]);require(start>=0 and count>0,'IDENTITY');ranges.append((start,start+count))
+    count=0
+    with os.scandir('/proc') as entries:
+        for entry in entries:
+            if not entry.name.isdigit():continue
+            count+=1;require(count<=4096,'IDENTITY')
+            try:sample=fixture_process(int(entry.name))
+            except FileNotFoundError:continue
+            uids.update(sample['uids']);gids.update(sample['gids'])
+            for raw_map in sample['maps'] or ():
+                rows=[tuple(int(n) for n in line.split()) for line in raw_map.splitlines()]
+                require(rows and len(rows)<=32 and all(len(row)==3 and min(row)>=0 and row[2]>0 for row in rows),'IDENTITY')
+                ranges.extend((outside,outside+count) for inside,outside,count in rows if inside!=outside)
+    return uids,gids,ranges
+
+
+def fixture_select(uids,gids,ranges,pool=FIXTURE_POOL):
+    selected=[]
+    for position,value in enumerate(pool):
+        if position>=256:break
+        require(type(value) is int and value>0,'IDENTITY')
+        if value in uids or value in gids or value in FIXTURE_RESERVED or any(a<=value<b for a,b in ranges):continue
+        selected.append(value)
+        if len(selected)==len(FIXTURE_ROLES):return dict(zip(FIXTURE_ROLES,selected))
+    fixture_unknown()
+
+
+def fixture_accounts():
+    import pwd,grp
+    result={}
+    for role in FIXTURE_ROLES:
+        entry=pwd.getpwnam('evote_'+role);group=grp.getgrgid(entry.pw_gid)
+        require(entry.pw_uid>0 and entry.pw_gid>0 and group.gr_name=='evote_'+role
+            and entry.pw_dir=='/nonexistent' and entry.pw_shell=='/usr/sbin/nologin'
+            and not any(entry.pw_name in g.gr_mem for g in grp.getgrall()),'OWNERSHIP')
+        result[role]=(entry.pw_uid,entry.pw_gid)
+    require(len({v[0] for v in result.values()})==12 and len({v[1] for v in result.values()})==12,'OWNERSHIP')
+    return result
+
+
+def _provision_fixture_accounts():
+    """Hosted disposable fixture only. Partial creations are retained, never adopted."""
+    import pwd,grp,fcntl
+    authorize()
+    path=Path('/run/evote-hosted-identity.lock')
+    fd=os.open(path,os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    try:
+        value=os.fstat(fd);require(value.st_uid==0 and value.st_nlink==1 and stat.S_ISREG(value.st_mode) and stat.S_IMODE(value.st_mode)==0o600,'OWNERSHIP')
+        fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        require(not {'evote_'+r for r in FIXTURE_ROLES}&{p.pw_name for p in pwd.getpwall()}
+            and not {'evote_'+r for r in FIXTURE_ROLES}&{g.gr_name for g in grp.getgrall()},'OWNERSHIP')
+        snapshot=fixture_host_snapshot();selected=fixture_select(*snapshot)
+        for role,value in selected.items():
+            # Reobserve before each creation. NSS tools enforce numeric/name
+            # uniqueness atomically; races/failures are refused, never retried.
+            used_uid,used_gid,ranges=fixture_host_snapshot()
+            require(value not in used_uid and value not in used_gid and not any(a<=value<b for a,b in ranges),'IDENTITY')
+            name='evote_'+role
+            for command in (['/usr/sbin/groupadd','--system','--gid',str(value),name],
+                ['/usr/sbin/useradd','--system','--no-user-group','--uid',str(value),'--gid',str(value),'--no-create-home','--home-dir','/nonexistent','--shell','/usr/sbin/nologin',name]):
+                result=subprocess.run(command,stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=10,check=False)
+                require(result.returncode==0,'OWNERSHIP')
+            entry=pwd.getpwnam(name);require((entry.pw_uid,entry.pw_gid)==(value,value),'OWNERSHIP')
+        accounts=fixture_accounts()
+        require(accounts=={role:(value,value) for role,value in selected.items()},'OWNERSHIP')
+        # All roles exist before any fixture worker: numeric live identities
+        # not represented in NSS must still be absent after provisioning.
+        process_count=0
+        with os.scandir('/proc') as entries:
+            for entry in entries:
+                if not entry.name.isdigit():continue
+                process_count+=1;require(process_count<=4096,'IDENTITY')
+                try:sample=fixture_process(int(entry.name))
+                except FileNotFoundError:continue
+                require(not sample['uids']&{v[0] for v in accounts.values()} and not sample['gids']&{v[1] for v in accounts.values()},'IDENTITY')
+        print('PASS guarded_identity checkpoint=provisioned',flush=True)
+    finally:os.close(fd)
+
+
+def provision_fixture_accounts():
+    try:_provision_fixture_accounts();return 0
+    except BaseException:
+        print('FAIL guarded_identity category=provisioning',flush=True);return 1
+
+
+def fixture_identity_preflight(plan,transport):
+    """Fresh actual-container proof on every default AND retained invocation.
+
+    Provisional allocation is not isolation approval. Known future pinned
+    process users 0 and 999 are translated through EACH live namespace map.
+    """
+    authorize();category='unknown'
+    try:
+        require(plan['postgres_image']==FIXTURE_IMAGE,'IDENTITY')
+        accounts=fixture_accounts();uids={v[0] for v in accounts.values()};gids={v[1] for v in accounts.values()}
+        endpoints={};samples={}
+        for kind in ('ra','voting'):
+            transport.verify(kind);endpoint=transport._collect(kind);sample=fixture_process(endpoint.container_pid)
+            future_uid={fixture_map(sample['maps'][0],n) for n in (0,999)}
+            future_gid={fixture_map(sample['maps'][1],n) for n in (0,101,999)}
+            require(not sample.get('zombie',False) and sample['uids']=={fixture_map(sample['maps'][0],999)} and sample.get('primary_gids')=={fixture_map(sample['maps'][1],999)},'IDENTITY')
+            primary=sample.get('primary_gids');supplementary=sample.get('supplementary_gids')
+            require(type(primary) is set and type(supplementary) is set
+                and all(type(n) is int and n>=0 for n in primary|supplementary)
+                and sample['gids']==primary|supplementary,'IDENTITY')
+            if uids&future_uid or gids&(future_gid|sample['gids']):category='conflict';fixture_unknown()
+            endpoints[kind]=endpoint;samples[kind]=sample
+        relays={}
+        for kind,child in transport.children.items():
+            require(kind in {'ra','voting'} and child.process.poll() is None and observe(plan['identifiers']['profile'],'relay_'+kind,child.process.pid)==child.ref,'OWNERSHIP')
+            relays[child.process.pid]=child.ref
+        count=0
+        with os.scandir('/proc') as entries:
+            for entry in entries:
+                if not entry.name.isdigit():continue
+                count+=1;require(count<=4096,'IDENTITY')
+                pid=int(entry.name)
+                try:sample=fixture_process(pid)
+                except FileNotFoundError:continue
+                if not sample['uids']&uids and not sample['gids']&gids:continue
+                require(not sample.get('zombie',False),'IDENTITY')
+                ref=relays.get(pid)
+                expected=accounts.get(ref.service) if ref is not None else None
+                if ref is None or expected is None or sample['start']!=ref.start_ticks or sample['uids']!={expected[0]} or sample['gids']!={expected[1]}:
+                    category='conflict';fixture_unknown()
+        for kind in ('ra','voting'):
+            require(transport._collect(kind)==endpoints[kind] and fixture_process(endpoints[kind].container_pid)==samples[kind],'IDENTITY')
+        print('PASS guarded_identity checkpoint=verified',flush=True)
+    except BaseException:
+        print('FAIL guarded_identity category='+category,flush=True);raise
+
+
 class LifecycleFailure(ReviewRefused):
     """Retain original failures privately; diagnostics must never stringify them."""
     def __init__(self, failures, *, preserve_resources=False):

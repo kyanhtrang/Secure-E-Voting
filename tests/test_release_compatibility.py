@@ -887,3 +887,269 @@ def test_uid_actual_enrollment_hook_preserves_original(uid_helpers,capsys):
     assert caught.value is error and diagnostic.first_error is error
     assert observer.call_count==manager.enroll.call_count==1
     out=capsys.readouterr().out;assert 'completeness' in out and 'SECRET_CANARY' not in out
+
+
+
+def test_fixture_allocator_exclusions_and_exhaustion():
+    from scripts import guarded_election_services as s
+    selected=s.fixture_select({30000},{30001},[(30002,30005)])
+    assert len(selected)==12 and len(set(selected.values()))==12 and min(selected.values())==30005
+    assert not set(selected.values())&s.FIXTURE_RESERVED
+    for pool in ([999,61001,62099],range(30000,30011),iter([999]*1000)):
+        with pytest.raises(ReviewRefused):s.fixture_select(set(),set(),[],pool=pool)
+
+
+@pytest.mark.parametrize('raw,inside,expected',[('0 0 4294967295',999,999),('0 100000 65536',999,100999),('0 30000 65536',0,30000)])
+def test_fixture_namespace_id_translation(raw,inside,expected):
+    from scripts.guarded_election_services import fixture_map
+    assert fixture_map(raw,inside)==expected
+
+
+@pytest.mark.parametrize('raw',['','SECRET_CANARY','0 1 1','0 100000 65536\n0 200000 65536','0 0 0'])
+def test_fixture_unknown_maps_refused(raw):
+    from scripts.guarded_election_services import fixture_map
+    with pytest.raises(ReviewRefused):fixture_map(raw,999)
+
+
+@pytest.fixture
+def identity_preflight_lab(monkeypatch):
+    from scripts import guarded_election_services as s
+    from types import SimpleNamespace
+    monkeypatch.setattr(s,'authorize',lambda:None)
+    accounts={r:(30000+i,30000+i) for i,r in enumerate(s.FIXTURE_ROLES)}
+    monkeypatch.setattr(s,'fixture_accounts',lambda:accounts)
+    samples={101:dict(start=1,uids={999},gids={999},primary_gids={999},supplementary_gids=set(),maps=('0 0 4294967295','0 0 4294967295'),ns=(11,1)),102:dict(start=2,uids={999},gids={999},primary_gids={999},supplementary_gids=set(),maps=('0 0 4294967295','0 0 4294967295'),ns=(12,1)),103:dict(start=3,uids={30000},gids={30000},primary_gids={30000},supplementary_gids=set(),maps=('0 0 4294967295','0 0 4294967295'),ns=(10,1))}
+    monkeypatch.setattr(s,'fixture_process',lambda pid:dict(samples[pid]))
+    monkeypatch.setattr(s,'observe',lambda *a:ref)
+    endpoints={'ra':SimpleNamespace(container_pid=101),'voting':SimpleNamespace(container_pid=102)}
+    calls=[]
+    transport=SimpleNamespace(verify=lambda kind:None,_collect=lambda kind:(calls.append(kind) or endpoints[kind]),children={})
+    ref=SimpleNamespace(service='relay_ra',start_ticks=3)
+    transport.children={'ra':SimpleNamespace(process=SimpleNamespace(pid=103,poll=lambda:None),ref=ref)}
+    class Entries:
+        def __enter__(self):return iter([SimpleNamespace(name=str(pid)) for pid in samples])
+        def __exit__(self,*a):pass
+    monkeypatch.setattr(s.os,'scandir',lambda path:Entries())
+    return SimpleNamespace(s=s,accounts=accounts,samples=samples,transport=transport,calls=calls,endpoints=endpoints,plan={'postgres_image':s.FIXTURE_IMAGE,'identifiers':{'profile':'synthetic'}})
+
+
+def test_preflight_running_relays_and_fresh_instances(identity_preflight_lab,capsys):
+    f=identity_preflight_lab;f.s.fixture_identity_preflight(f.plan,f.transport)
+    assert 'checkpoint=verified' in capsys.readouterr().out
+    f.endpoints['ra']=__import__('types').SimpleNamespace(container_pid=201)
+    f.samples[201]=dict(f.samples[101],uids={30999},gids={30999},primary_gids={30999},supplementary_gids=set(),maps=('0 30000 65536','0 30000 65536'),ns=(21,2))
+    with pytest.raises(ReviewRefused):f.s.fixture_identity_preflight(f.plan,f.transport)
+    assert 'category=conflict' in capsys.readouterr().out and len(f.calls)>=5
+
+
+@pytest.mark.parametrize('failure',['overlap','unknown','changed','foreign_live'])
+def test_preflight_refuses_conflicts_and_unknown(identity_preflight_lab,capsys,monkeypatch,failure):
+    f=identity_preflight_lab
+    if failure=='overlap':f.accounts['relay_ra']=(999,999)
+    elif failure=='unknown':f.samples[101]['maps']=('0 0 1','0 0 1')
+    elif failure=='foreign_live':f.transport.children={}
+    else:
+        original=f.s.fixture_process;calls=[0]
+        def sample(pid):
+            value=original(pid)
+            if pid==101:
+                calls[0]+=1
+                if calls[0]>1:value=dict(value,start=999)
+            return value
+        monkeypatch.setattr(f.s,'fixture_process',sample)
+    with pytest.raises(ReviewRefused):f.s.fixture_identity_preflight(f.plan,f.transport)
+    out=capsys.readouterr().out
+    assert 'FAIL guarded_identity category=' in out and 'checkpoint=verified' not in out
+    assert 'SECRET_CANARY' not in out
+
+
+def test_preflight_remapped_nonoverlap(identity_preflight_lab,capsys):
+    f=identity_preflight_lab
+    for pid in (101,102):f.samples[pid]=dict(f.samples[pid],uids={100999},gids={100999},primary_gids={100999},supplementary_gids=set(),maps=('0 100000 65536','0 100000 65536'))
+    f.s.fixture_identity_preflight(f.plan,f.transport)
+    assert 'checkpoint=verified' in capsys.readouterr().out
+
+
+
+@pytest.mark.skipif(sys.platform!='linux' or not hasattr(os,'geteuid') or os.geteuid()!=0,reason='Isolated Linux shadow-tools fixture')
+@pytest.mark.parametrize('failure',[False,True])
+def test_actual_shadow_fixture_provisioning(monkeypatch,tmp_path,capsys,failure):
+    import pwd,grp,subprocess,os
+    from types import SimpleNamespace
+    from scripts import guarded_election_services as s
+    root=tmp_path/'shadow-root';etc=root/'etc';etc.mkdir(parents=True)
+    (etc/'passwd').write_text('root:x:0:0:synthetic:/root:/bin/sh\nexisting:x:30000:30001:synthetic:/nonexistent:/usr/sbin/nologin\n')
+    (etc/'group').write_text('root:x:0:\nexisting:x:30001:\n')
+    (etc/'shadow').write_text('root:!:0:0:99999:7:::\n');(etc/'shadow').chmod(0o600)
+    (etc/'gshadow').write_text('root:!::\n');(etc/'gshadow').chmod(0o600)
+    (etc/'login.defs').write_text('SYS_UID_MIN 101\nSYS_UID_MAX 999\nSYS_GID_MIN 101\nSYS_GID_MAX 999\nUID_MIN 1000\nGID_MIN 1000\nUSERGROUPS_ENAB yes\n')
+    def users():
+        return [SimpleNamespace(pw_name=p[0],pw_uid=int(p[2]),pw_gid=int(p[3]),pw_dir=p[5],pw_shell=p[6]) for p in (line.split(':') for line in (etc/'passwd').read_text().splitlines())]
+    def groups():
+        return [SimpleNamespace(gr_name=p[0],gr_gid=int(p[2]),gr_mem=p[3].split(',') if p[3] else []) for p in (line.split(':') for line in (etc/'group').read_text().splitlines())]
+    def user(name):
+        for value in users():
+            if value.pw_name==name:return value
+        raise KeyError(name)
+    monkeypatch.setattr(pwd,'getpwall',users);monkeypatch.setattr(pwd,'getpwnam',user)
+    monkeypatch.setattr(grp,'getgrall',groups);monkeypatch.setattr(grp,'getgrgid',lambda gid:next(g for g in groups() if g.gr_gid==gid))
+    monkeypatch.setattr(s,'authorize',lambda:None)
+    original_open=os.open
+    def open_file(path,*a,**k):
+        if str(path)=='/run/evote-hosted-identity.lock':path=tmp_path/'identity.lock'
+        return original_open(path,*a,**k)
+    monkeypatch.setattr(os,'open',open_file)
+    run=subprocess.run;commands=[];created=[0]
+    def command(args,**kwargs):
+        assert args[0] in {'/usr/sbin/useradd','/usr/sbin/groupadd'}
+        commands.append(args)
+        if args[0].endswith('useradd'):
+            created[0]+=1
+            if failure and created[0]==4:return SimpleNamespace(returncode=1)
+        return run([args[0],'--root',str(root),*args[1:]],**kwargs)
+    monkeypatch.setattr(s.subprocess,'run',command)
+    status=s.provision_fixture_accounts();out=capsys.readouterr().out
+    assert status==int(failure)
+    assert user('existing').pw_uid==30000 and user('existing').pw_gid==30001
+    assert all('--uid' in args and '--gid' in args for args in commands if args[0].endswith('useradd'))
+    if not failure:
+        accounts=s.fixture_accounts();assert len(accounts)==12
+        assert not {v[0] for v in accounts.values()}&{999,30000,30001}
+        assert all(a==b for a,b in accounts.values())
+        assert 'checkpoint=provisioned' in out
+    else:assert len([u for u in users() if u.pw_name.startswith('evote_')])==3
+    before=len(commands)
+    assert s.provision_fixture_accounts()==1 and len(commands)==before
+    assert 'Traceback' not in out and 'SECRET_CANARY' not in out
+
+
+def test_actual_early_preflight_precedes_journey(identity_preflight_lab,monkeypatch):
+    import ast
+    from scripts import guarded_full_election_e2e as gate
+    f=identity_preflight_lab;f.accounts['relay_ra']=(999,999)
+    source=ast.parse((ROOT/'scripts/guarded_full_election_e2e.py').read_text())
+    fn=next(n for n in source.body if isinstance(n,ast.FunctionDef) and n.name=='election')
+    index=next(i for i,n in enumerate(fn.body) if isinstance(n,ast.Expr) and isinstance(n.value,ast.Call) and isinstance(n.value.func,ast.Name) and n.value.func.id=='fixture_identity_preflight')
+    scope=dict(authorize=lambda:None,validate_plan=lambda p:None,fixture_identity_preflight=f.s.fixture_identity_preflight,
+        context={'plan':f.plan,'setup':None,'factories':None,'transport':f.transport})
+    with pytest.raises(ReviewRefused):exec(compile(ast.Module(body=fn.body[:index+1],type_ignores=[]),'actual-early-preflight','exec'),scope)
+    assert all(not any(isinstance(c,ast.Call) and isinstance(c.func,ast.Name) and c.func.id=='_materials' for c in ast.walk(n)) for n in fn.body[:index+1])
+
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Linux pwd/grp identity snapshot')
+def test_host_identity_snapshot_reserves_unregistered_process_and_maps(monkeypatch):
+    import pwd,grp
+    from types import SimpleNamespace
+    from scripts import guarded_election_services as s
+    monkeypatch.setattr(pwd,'getpwall',lambda:[]);monkeypatch.setattr(grp,'getgrall',lambda:[])
+    original=Path.exists
+    monkeypatch.setattr(Path,'exists',lambda p:False if str(p) in {'/etc/subuid','/etc/subgid'} else original(p))
+    class Entries:
+        def __enter__(self):return iter([SimpleNamespace(name='123')])
+        def __exit__(self,*a):pass
+    monkeypatch.setattr(s.os,'scandir',lambda *a:Entries())
+    monkeypatch.setattr(s,'fixture_process',lambda pid:dict(uids={30000},gids={30001},maps=('0 100000 65536','0 200000 65536')))
+    snapshot=s.fixture_host_snapshot();assert 30000 in snapshot[0] and 30001 in snapshot[1]
+    selected=s.fixture_select(*snapshot,pool=[100999,200999,*range(30002,30014)])
+    assert set(selected.values())==set(range(30002,30014))
+    monkeypatch.setattr(s,'fixture_process',lambda pid:(_ for _ in ()).throw(PermissionError('SECRET_CANARY')))
+    with pytest.raises(PermissionError):s.fixture_host_snapshot()
+
+
+
+@pytest.mark.skipif(sys.platform!='linux' or not hasattr(os,'geteuid') or os.geteuid()!=0,reason='Isolated original shadow allocation reproduction')
+def test_rejected_implicit_uid_999_mechanism(tmp_path):
+    from scripts import guarded_election_services as s
+    root=tmp_path/'implicit-root';etc=root/'etc';etc.mkdir(parents=True)
+    (etc/'passwd').write_text('root:x:0:0:synthetic:/root:/bin/sh\n')
+    (etc/'group').write_text('root:x:0:\n')
+    (etc/'shadow').write_text('root:!:0:0:99999:7:::\n');(etc/'shadow').chmod(0o600)
+    (etc/'gshadow').write_text('root:!::\n');(etc/'gshadow').chmod(0o600)
+    (etc/'login.defs').write_text('SYS_UID_MIN 101\nSYS_UID_MAX 999\nSYS_GID_MIN 101\nSYS_GID_MAX 999\nUID_MIN 1000\nGID_MIN 1000\nUSERGROUPS_ENAB yes\n')
+    result=subprocess.run(['/usr/sbin/useradd','--root',str(root),'--system','--no-create-home','--home-dir','/nonexistent','--shell','/usr/sbin/nologin','evote_relay_ra'],capture_output=True)
+    assert result.returncode==0
+    legacy=int(next(row for row in (etc/'passwd').read_text().splitlines() if row.startswith('evote_relay_ra:')).split(':')[2])
+    assert legacy==s.fixture_map('0 0 4294967295',999)==999
+    corrected=s.fixture_select({0},{0},[])
+    assert legacy not in corrected.values() and len(set(corrected.values()))==12
+
+
+
+@pytest.mark.parametrize('remapped',[False,True])
+def test_pinned_postgres_supplementary_groups_disjoint(identity_preflight_lab,capsys,remapped):
+    f=identity_preflight_lab;base=100000 if remapped else 0
+    mapping='0 '+str(base)+' 65536'
+    for pid in (101,102):f.samples[pid]=dict(f.samples[pid],uids={base+999},gids={base+999,base+101},primary_gids={base+999},supplementary_gids={base+101},maps=(mapping,mapping))
+    f.s.fixture_identity_preflight(f.plan,f.transport)
+    assert 'checkpoint=verified' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('remapped',[False,True])
+@pytest.mark.parametrize('observed',[False,True])
+def test_pinned_supplementary_group_conflict_is_refused(identity_preflight_lab,capsys,remapped,observed):
+    f=identity_preflight_lab;base=100000 if remapped else 0;mapping='0 '+str(base)+' 65536'
+    for pid in (101,102):f.samples[pid]=dict(f.samples[pid],uids={base+999},gids={base+999}|({base+101} if observed else set()),primary_gids={base+999},supplementary_gids={base+101} if observed else set(),maps=(mapping,mapping))
+    f.accounts['web_admin']=(30100,base+101)
+    with pytest.raises(ReviewRefused):f.s.fixture_identity_preflight(f.plan,f.transport)
+    out=capsys.readouterr().out
+    assert 'category=conflict' in out and 'checkpoint=verified' not in out
+
+
+@pytest.mark.parametrize('failure',['wrong_primary','supplement_cannot_compensate','missing_primary','missing_supplement','inconsistent_union','invalid_group','missing_map','changed_groups'])
+def test_pinned_primary_and_supplementary_evidence_refused(identity_preflight_lab,capsys,monkeypatch,failure):
+    f=identity_preflight_lab
+    for pid in (101,102):f.samples[pid]=dict(f.samples[pid],gids={999,101},primary_gids={999},supplementary_gids={101})
+    sample=f.samples[101]
+    if failure=='wrong_primary':sample.update(primary_gids={998},gids={998,101})
+    elif failure=='supplement_cannot_compensate':sample.update(primary_gids={101},supplementary_gids={999})
+    elif failure=='missing_primary':sample.pop('primary_gids')
+    elif failure=='missing_supplement':sample.pop('supplementary_gids')
+    elif failure=='inconsistent_union':sample['gids']={999}
+    elif failure=='invalid_group':sample.update(supplementary_gids={'SECRET_CANARY'})
+    elif failure=='missing_map':sample['maps']=('0 0 1000','0 0 100\n999 999 1')
+    else:
+        original=f.s.fixture_process;calls=[0]
+        def process(pid):
+            data=original(pid)
+            if pid==101:
+                calls[0]+=1
+                if calls[0]>1:data=dict(data,supplementary_gids=set(),gids={999})
+            return data
+        monkeypatch.setattr(f.s,'fixture_process',process)
+    with pytest.raises(ReviewRefused):f.s.fixture_identity_preflight(f.plan,f.transport)
+    out=capsys.readouterr().out
+    assert 'checkpoint=verified' not in out and 'SECRET_CANARY' not in out
+
+
+
+@pytest.mark.parametrize('overlap',[False,True])
+def test_actual_additional_supplementary_identity_is_checked(identity_preflight_lab,capsys,overlap):
+    f=identity_preflight_lab
+    for pid in (101,102):f.samples[pid]=dict(f.samples[pid],gids={999,101,30020},primary_gids={999},supplementary_gids={101,30020})
+    if overlap:
+        f.accounts['web_admin']=(30100,30020)
+        with pytest.raises(ReviewRefused):f.s.fixture_identity_preflight(f.plan,f.transport)
+        assert 'category=conflict' in capsys.readouterr().out
+    else:
+        f.s.fixture_identity_preflight(f.plan,f.transport)
+        assert 'checkpoint=verified' in capsys.readouterr().out
+
+
+def test_fixture_process_primary_supplementary_swap_refused(monkeypatch,tmp_path):
+    import io
+    from scripts import guarded_election_services as s
+    folder=tmp_path/'77';(folder/'ns').mkdir(parents=True)
+    for name in ('pid','user'):(folder/'ns'/name).touch()
+    original=Path.open;calls=[0]
+    def open_file(path,*args,**kwargs):
+        if path.parent==folder and path.name in {'stat','status','uid_map','gid_map'}:
+            if path.name=='stat':data='77 (fixture) '+' '.join(['S']+['0']*18+['1'])
+            elif path.name=='status':
+                calls[0]+=1;gid,groups=(999,101) if calls[0]==1 else (101,999)
+                data='Uid: 999 999 999 999\nGid: '+(' '.join([str(gid)]*4))+'\nGroups: '+str(groups)+'\nState: S\n'
+            else:data='0 0 4294967295'
+            return io.BytesIO(data.encode())
+        return original(path,*args,**kwargs)
+    monkeypatch.setattr(Path,'open',open_file)
+    with pytest.raises(ReviewRefused):s.fixture_process(77,tmp_path)
