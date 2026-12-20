@@ -13,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import pwd
 import xml.etree.ElementTree as ET
 from unittest.mock import patch
@@ -107,6 +108,178 @@ def snapshot(setup,kind):
     return hashlib.sha256(repr(observations).encode()).digest()
 
 
+
+# Diagnostic limits, not acceptance requirements. No commands or process control.
+UID_SCAN_LIMIT=4096
+UID_MATCH_LIMIT=64
+UID_TIME_LIMIT=1.0
+UID_ROLES=tuple(sorted(SERVICES))+('relay_ra','relay_voting')
+UID_COUNTS=('matches','zombie','non_zombie','unknown_state','ra_namespace','voting_namespace',
+    'other_namespace','unknown_namespace','identity_mapped','remapped','unknown_mapping')
+
+
+def _uid_read(path,limit=16384):
+    fd=os.open(path,os.O_RDONLY|os.O_NOFOLLOW|os.O_NONBLOCK)
+    try:
+        raw=os.read(fd,limit+1)
+        if len(raw)>limit:raise ValueError()
+        return raw.decode('ascii')
+    finally:os.close(fd)
+
+
+def _uid_sample(pid,proc=Path('/proc')):
+    """Stable PID/start/real-UID sample; unavailable namespace data stays unknown."""
+    if type(pid) is not int or not 0<pid<2**31:return None
+    folder=proc/str(pid)
+    try:
+        def status():
+            lines=_uid_read(folder/'status').splitlines()
+            uid=int(next(v for v in lines if v.startswith('Uid:')).split()[1])
+            state=next(v for v in lines if v.startswith('State:')).split()[1]
+            return uid,state
+        def ticks():return int(_uid_read(folder/'stat',8192).rsplit(')',1)[1].split()[19])
+        before=ticks();uid,state=status()
+        try:
+            def namespaces():
+                values=[]
+                for name in ('pid','user'):
+                    value=(folder/'ns'/name).stat();values.append((value.st_dev,value.st_ino))
+                return tuple(values)
+            ns=namespaces();mapping=_uid_read(folder/'uid_map',4096)
+            if namespaces()!=ns or _uid_read(folder/'uid_map',4096)!=mapping:return None
+        except (OSError,ValueError,UnicodeError):ns=None;mapping=None
+        after_uid,after_state=status()
+        if ticks()!=before or after_uid!=uid:return None
+        return dict(start=before,uid=uid,state=after_state,pidns=None if ns is None else ns[0],
+            userns=None if ns is None else ns[1],mapping=mapping)
+    except (OSError,ValueError,UnicodeError,IndexError,StopIteration):return None
+
+
+def _uid_verification_floor():
+    try:return int(time.clock_gettime(time.CLOCK_BOOTTIME)*os.sysconf('SC_CLK_TCK'))
+    except Exception:return None
+
+
+def _uid_anchors(endpoints,proc=Path('/proc'),before=None):
+    """Passive anchors taken immediately after existing endpoint verification."""
+    try:
+        if type(before) is not int or before<=0:return None
+        result={'boot':_uid_read(proc/'sys/kernel/random/boot_id',128).strip()}
+        for kind in ('ra','voting'):
+            endpoint=json.loads(endpoints[kind]);pid=endpoint['container_pid']
+            sample=_uid_sample(pid,proc)
+            # Refuse anchors created during/after verification, including the
+            # ambiguous equality tick: PID reuse must not claim ownership.
+            if type(sample) is not dict or type(sample.get('start')) is not int or sample['start']>=before:sample=None
+            result[kind]=(pid,dict(sample) if type(sample) is dict else None)
+        return result
+    except Exception:return None
+
+
+def _uid_mapping(value):
+    try:
+        if type(value) is not str:return 'unknown_mapping'
+        rows=[tuple(int(n) for n in line.split()) for line in value.splitlines()]
+        if not rows or len(rows)>32 or any(len(row)!=3 or min(row)<0 or row[2]==0 for row in rows):return 'unknown_mapping'
+        return 'identity_mapped' if all(a==b for a,b,_ in rows) else 'remapped'
+    except (ValueError,TypeError):return 'unknown_mapping'
+
+
+def _uid_safe_report(value):
+    """Final output boundary: never trust observation keys, categories or counts."""
+    def count(v,limit):return min(max(v,0),limit) if type(v) is int else 0
+    if type(value) is not dict:value={}
+    state=value.get('completeness')
+    result=dict(completeness=state if type(state) is str and state in {'complete','partial','unknown'} else 'unknown',
+        scanned=count(value.get('scanned'),UID_SCAN_LIMIT),matches=count(value.get('matches'),UID_MATCH_LIMIT),
+        unknown_processes=count(value.get('unknown_processes'),UID_MATCH_LIMIT),
+        executable_identity='not_observed',roles=[])
+    rows=value.get('roles',{})
+    if type(rows) is dict:
+        for role in UID_ROLES:
+            row=rows.get(role)
+            if type(row) is dict:
+                result['roles'].append(dict(role=role,**{key:count(row.get(key),UID_MATCH_LIMIT) for key in UID_COUNTS}))
+    return result
+
+
+def _uid_observe(runtime,anchors,proc=Path('/proc')):
+    result=dict(completeness='complete',scanned=0,matches=0,unknown_processes=0,roles={})
+    deadline=time.monotonic()+UID_TIME_LIMIT
+    try:
+        roles={}
+        for role in UID_ROLES:
+            accounts=runtime.get('relay_accounts',{}) if role.startswith('relay_') else runtime.get('accounts',{})
+            key=role[6:] if role.startswith('relay_') else role
+            pair=accounts.get(key) if type(accounts) is dict else None
+            if type(pair) in (list,tuple) and len(pair)==2 and type(pair[0]) is int and pair[0]>0:roles[role]=pair[0]
+        verified={}
+        if type(anchors) is dict and anchors.get('boot')==_uid_read(proc/'sys/kernel/random/boot_id',128).strip():
+            for kind in ('ra','voting'):
+                pid,prior=anchors[kind];current=_uid_sample(pid,proc)
+                fields=('start','uid','pidns','userns','mapping')
+                if type(prior) is dict and type(current) is dict and current.get('pidns') is not None and all(current.get(k)==prior.get(k) for k in fields):verified[kind]=current['pidns']
+        stable_anchors=len(verified)==2 and verified['ra']!=verified['voting']
+        if not stable_anchors:result['completeness']='partial'
+        with os.scandir(proc) as entries:
+            for entry in entries:
+                if not entry.name.isdigit():continue
+                if result['scanned']>=UID_SCAN_LIMIT or result['matches']>=UID_MATCH_LIMIT or time.monotonic()>=deadline:
+                    result['completeness']='partial';break
+                pid=int(entry.name)
+                if pid==os.getpid():continue
+                result['scanned']+=1
+                sample=_uid_sample(pid,proc)
+                if sample is None:
+                    result['unknown_processes']+=1;result['completeness']='partial';continue
+                matched=[role for role,uid in roles.items() if uid==sample['uid']]
+                if not matched:continue
+                result['matches']+=1
+                namespace='unknown_namespace'
+                if stable_anchors and sample['pidns'] is not None:
+                    namespace='ra_namespace' if sample['pidns']==verified['ra'] else 'voting_namespace' if sample['pidns']==verified['voting'] else 'other_namespace'
+                mapping=_uid_mapping(sample['mapping'])
+                state='zombie' if sample['state']=='Z' else 'non_zombie' if sample['state'] in {'R','S','D','T','t','I','X','x','P','W'} else 'unknown_state'
+                if namespace=='unknown_namespace' or mapping=='unknown_mapping' or state=='unknown_state':result['completeness']='partial'
+                for role in matched:
+                    row=result['roles'].setdefault(role,{key:0 for key in UID_COUNTS})
+                    for key in ('matches',namespace,mapping,state):row[key]+=1
+        # Invalidate namespace claims if an approved anchor changed during scanning.
+        if stable_anchors:
+            for kind in ('ra','voting'):
+                pid,prior=anchors[kind];current=_uid_sample(pid,proc)
+                if current is None or any(current.get(k)!=prior.get(k) for k in ('start','uid','pidns','userns','mapping')):
+                    result['completeness']='partial'
+                    for row in result['roles'].values():
+                        row['unknown_namespace']=row['matches']
+                        for key in ('ra_namespace','voting_namespace','other_namespace'):row[key]=0
+                    break
+    except Exception:
+        result['completeness']='unknown'
+        for row in result['roles'].values():
+            row['unknown_namespace']=row['matches']
+            for key in ('ra_namespace','voting_namespace','other_namespace'):row[key]=0
+    return _uid_safe_report(result)
+
+
+def _uid_refusal_evidence(error,runtime,anchors):
+    """Best effort only. The caller must rethrow the original refusal."""
+    related=False
+    try:
+        detail=transition.refusal_details(error)
+        if detail['refusal_code']!='LIFECYCLE' or detail['check']!='quiescence_live_service_uid':return
+        related=True
+        report=_uid_observe(runtime,anchors)
+        # Re-filter even injected observer results; no arbitrary output is emitted.
+        rows={row['role']:row for row in report.get('roles',[]) if type(row) is dict and type(row.get('role')) is str and row['role'] in UID_ROLES}
+        safe=_uid_safe_report(dict(report,roles=rows))
+        print('INFO guarded_uid_origin '+json.dumps(safe,sort_keys=True,separators=(',',':')),flush=True)
+    except BaseException:
+        if not related:return
+        try:print('INFO guarded_uid_origin {"completeness":"unknown"}',flush=True)
+        except BaseException:pass
+
+
 class Continuity:
     def __init__(self): self.phases=[]; self.diagnostics=gate.MaintenanceDiagnostics()
 
@@ -121,7 +294,9 @@ class Continuity:
             launches=transition_resume(launches,receipt,phase)
         before={kind:self.diagnostics.call(phase,'snapshot_'+kind,snapshot,c['setup'],kind) for kind in ('ra','voting')}
         with self.diagnostics.operation(phase,'endpoints'):
+            origin_floor=_uid_verification_floor()
             endpoints={kind:canonical(vars(transport._collect(kind))) for kind in ('ra','voting')}
+            origin_anchors=_uid_anchors(endpoints,before=origin_floor)
         with self.diagnostics.operation(phase,'evidence'):
             artifacts={str(p):p.read_bytes() for directory in (c['evidence'],c['mirror']) for p in directory.iterdir()}
         with self.diagnostics.operation(phase,'relay_shutdown'):
@@ -187,7 +362,11 @@ class Continuity:
                         return action+' '+transition.digest(canonical(request))
                 confirmation=approval('ENROLL',release=old,plan_path=old_path,runtime_path=runtime_path)
                 with self.diagnostics.operation(phase,'enrollment'):
-                    enrolled=manager.enroll(old,old_path,runtime_path,python,password,confirmation)
+                    try:
+                        enrolled=manager.enroll(old,old_path,runtime_path,python,password,confirmation)
+                    except transition.ReviewRefused as error:
+                        _uid_refusal_evidence(error,runtime,origin_anchors)
+                        raise
                 with self.diagnostics.operation(phase,'preparation'):
                     prepared=manager.prepare(new,python,password,approval('PREPARE',release=new))
                 with self.diagnostics.operation(phase,'activation'):

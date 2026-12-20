@@ -549,7 +549,7 @@ def test_propagated_vs_independent_diagnostics(capsys):
 
 
 @pytest.mark.parametrize('failure',['description','construction','enrollment'])
-def test_actual_enrollment_description_order(failure,tmp_path,capsys,monkeypatch):
+def test_actual_enrollment_description_order(failure,tmp_path,capsys,monkeypatch,uid_helpers):
     import ast
     from types import SimpleNamespace
     from unittest.mock import Mock
@@ -565,7 +565,7 @@ def test_actual_enrollment_description_order(failure,tmp_path,capsys,monkeypatch
     canonical_fn=__import__('deployment.local_demo_policy',fromlist=['canonical']).canonical
     if failure=='construction':canonical_fn=Mock(side_effect=ValueError('SECRET_CANARY'))
     original=manager.enroll;manager.enroll=Mock(wraps=original)
-    d=MaintenanceDiagnostics();scope=dict(self=SimpleNamespace(diagnostics=d),phase='OPEN',manager=manager,python=None,transition=t,canonical=canonical_fn,old=None,old_path=None,runtime_path=None,password=None)
+    d=MaintenanceDiagnostics();scope=dict(self=SimpleNamespace(diagnostics=d),phase='OPEN',manager=manager,python=None,transition=t,canonical=canonical_fn,old=None,old_path=None,runtime_path=None,password=None,_uid_refusal_evidence=uid_helpers['_uid_refusal_evidence'],runtime={},origin_anchors=None)
     exec(compile(ast.Module(body=[approval],type_ignores=[]),'actual-approval','exec'),scope)
     with pytest.raises((ReviewRefused,ValueError)):
         exec(compile(ast.Module(body=[confirmation,call],type_ignores=[]),'actual-enrollment-call','exec'),scope)
@@ -668,3 +668,222 @@ def test_independent_cleanup_propagation_is_not_double_counted(capsys):
     assert out.count('attribution=independent')==1
     assert out.count('attribution=propagated')==1
     assert 'FAIL guarded_maintenance phase=OPEN operation=enrollment' in out
+
+
+@pytest.fixture
+def uid_helpers():
+    # Compile the actual evidence helper bodies without importing Linux-only pwd
+    # or initializing the election harness. No statements are reconstructed.
+    import ast,json,time,os
+    from deployment.local_demo_policy import SERVICES
+    tree=ast.parse((ROOT/'scripts/guarded_release_integration.py').read_text())
+    selected=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name.startswith('_uid_') or isinstance(n,ast.Assign) and any(isinstance(v,ast.Name) and v.id.startswith('UID_') for v in n.targets)]
+    scope=dict(Path=Path,json=json,time=time,os=os,SERVICES=SERVICES,transition=t)
+    exec(compile(ast.Module(body=selected,type_ignores=[]),'actual-uid-evidence','exec'),scope)
+    return scope
+
+
+@pytest.fixture
+def uid_proc_fixture(uid_helpers,tmp_path):
+    from types import SimpleNamespace
+    from deployment.local_demo_policy import canonical
+    g=uid_helpers;proc=tmp_path;boot='synthetic-boot'
+    samples={101:dict(start=1,uid=999,state='S',pidns=(1,11),userns=(1,1),mapping='0 0 4294967295'),
+             102:dict(start=2,uid=999,state='S',pidns=(1,12),userns=(1,1),mapping='0 0 4294967295')}
+    for pid in samples:(proc/str(pid)).mkdir()
+    g['_uid_read']=lambda *a,**k:boot
+    g['_uid_sample']=lambda pid,proc=None:samples.get(pid)
+    anchors=g['_uid_anchors']({kind:canonical({'container_pid':pid}) for kind,pid in [('ra',101),('voting',102)]},proc,before=1000)
+    def add(pid=103,**changes):
+        (proc/str(pid)).mkdir(exist_ok=True)
+        samples[pid]=dict(start=pid,uid=62099,state='S',pidns=(1,11),userns=(1,1),mapping='0 0 4294967295',**{})
+        samples[pid].update(changes)
+    runtime={'accounts':{'admin':[62099,62099],'ra_a':[62099,62099],'SECRET_CANARY':[62099,62099]},'relay_accounts':{}}
+    return SimpleNamespace(g=g,proc=proc,samples=samples,anchors=anchors,add=add,runtime=runtime)
+
+
+@pytest.mark.parametrize('namespace',['ra','voting','other','unknown'])
+@pytest.mark.parametrize('mapping',['identity','remapped','unknown'])
+@pytest.mark.parametrize('zombie',[False,True])
+def test_uid_origin_classification(uid_proc_fixture,namespace,mapping,zombie):
+    f=uid_proc_fixture;ns={'ra':(1,11),'voting':(1,12),'other':(1,13),'unknown':None}[namespace]
+    f.add(pidns=ns,mapping={'identity':'0 0 4294967295','remapped':'0 100000 65536','unknown':None}[mapping],state='Z' if zombie else 'S')
+    out=f.g['_uid_observe'](f.runtime,f.anchors,f.proc)
+    assert out['matches']==1 and [r['role'] for r in out['roles']]==['admin','ra_a']
+    for row in out['roles']:
+        assert row['matches']==1 and row['zombie' if zombie else 'non_zombie']==1
+        assert row[namespace+'_namespace']==1
+        assert row[{'identity':'identity_mapped','remapped':'remapped','unknown':'unknown_mapping'}[mapping]]==1
+    assert out['executable_identity']=='not_observed'
+    assert 'SECRET_CANARY' not in str(out)
+
+
+@pytest.mark.parametrize('failure',['disappeared','anchor_changed','namespace_unavailable'])
+def test_uid_origin_uncertainty(uid_proc_fixture,failure):
+    f=uid_proc_fixture;f.add()
+    if failure=='disappeared':f.samples[103]=None
+    elif failure=='namespace_unavailable':f.samples[103]['pidns']=None
+    else:f.samples[101]['start']=100
+    out=f.g['_uid_observe'](f.runtime,f.anchors,f.proc)
+    assert out['completeness']=='partial'
+    assert not any(row['ra_namespace'] or row['voting_namespace'] for row in out['roles'])
+
+
+def test_uid_origin_caps_and_suppression(uid_proc_fixture):
+    f=uid_proc_fixture
+    for pid in range(103,109):f.add(pid)
+    f.g['UID_MATCH_LIMIT']=2
+    out=f.g['_uid_observe'](f.runtime,f.anchors,f.proc)
+    assert out['matches']==2 and out['completeness']=='partial'
+    safe=f.g['_uid_safe_report']({'completeness':'SECRET_CANARY','scanned':10**9,'matches':-1,'roles':{'SECRET_CANARY':{'matches':3},'admin':{'matches':10**9,'ra_namespace':'SECRET_CANARY'}}})
+    assert 'SECRET_CANARY' not in str(safe) and safe['scanned']==f.g['UID_SCAN_LIMIT'] and safe['matches']==0
+    assert safe['roles'][0]['matches']==2 and safe['roles'][0]['ra_namespace']==0
+
+
+@pytest.mark.parametrize('related',[False,True])
+def test_uid_observer_failure_does_not_replace_refusal(uid_helpers,capsys,related):
+    g=uid_helpers;calls=[]
+    def fail(*args):calls.append(1);raise ValueError('SECRET_CANARY')
+    g['_uid_observe']=fail
+    error=ReviewRefused('LIFECYCLE');error.transition_check='quiescence_live_service_uid' if related else 'enroll_guard_2'
+    with pytest.raises(ReviewRefused) as caught:
+        try:raise error
+        except ReviewRefused as original:
+            g['_uid_refusal_evidence'](original,{},None)
+            raise
+    assert caught.value is error and len(calls)==int(related)
+    out=capsys.readouterr().out
+    assert 'SECRET_CANARY' not in out
+    assert ('completeness' in out)==related
+
+
+def test_uid_emitter_rejects_invalid_observer_fields(uid_helpers,capsys):
+    g=uid_helpers;g['_uid_observe']=lambda *a:{'completeness':'SECRET_CANARY','roles':[{'role':'SECRET_CANARY','matches':3},{'role':'admin','matches':10**9,'ra_namespace':'SECRET_CANARY'}]}
+    error=ReviewRefused('LIFECYCLE');error.transition_check='quiescence_live_service_uid'
+    g['_uid_refusal_evidence'](error,{},None)
+    out=capsys.readouterr().out;assert 'SECRET_CANARY' not in out and 'not_observed' in out
+
+
+@pytest.mark.skipif(sys.platform!='linux' or not hasattr(os,'geteuid') or os.geteuid()!=0,reason='Linux procfs and numeric UID fixture')
+def test_uid_actual_linux_namespace_and_zombie(uid_helpers):
+    import signal,time
+    g=uid_helpers
+    current=g['_uid_sample'](os.getpid());assert current is not None and current['pidns'] is not None
+    assert g['_uid_mapping'](current['mapping']) in {'identity_mapped','remapped'}
+    child=subprocess.Popen([sys.executable,'-B','-c','pass'],user=62099,group=62099,extra_groups=[],stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    try:
+        for _ in range(200):
+            sample=g['_uid_sample'](child.pid)
+            if sample is not None and sample['state']=='Z':break
+            time.sleep(.01)
+        else:pytest.fail('Owned fixture did not become zombie')
+        assert sample['uid']==62099 and sample['state']=='Z'
+    finally:child.wait(timeout=10)
+    assert g['_uid_sample'](child.pid) is None
+
+
+@pytest.mark.parametrize('change',['start','uid'])
+def test_uid_sample_identity_change_is_unknown(uid_helpers,tmp_path,change):
+    g=uid_helpers;folder=tmp_path/'77';(folder/'ns').mkdir(parents=True)
+    for name in ('pid','user'):(folder/'ns'/name).touch()
+    calls={'stat':0,'status':0}
+    def read(path,limit=16384):
+        name=path.name
+        if name=='stat':
+            calls['stat']+=1;start=calls['stat'] if change=='start' else 1
+            return '77 (synthetic) '+' '.join(['S']+['0']*18+[str(start)])
+        if name=='status':
+            calls['status']+=1;uid=62099+(calls['status']-1 if change=='uid' else 0)
+            return 'Uid: '+str(uid)+' 0 0 0\nState: S\n'
+        return '0 0 4294967295'
+    g['_uid_read']=read
+    assert g['_uid_sample'](77,tmp_path) is None
+
+
+def test_uid_anchor_changes_during_observation(uid_proc_fixture):
+    f=uid_proc_fixture;f.add();original=f.g['_uid_sample'];calls=[0]
+    def sample(pid,proc=None):
+        value=original(pid,proc)
+        if pid==101:
+            calls[0]+=1
+            if calls[0]>1:return dict(value,start=100)
+        return value
+    f.g['_uid_sample']=sample
+    out=f.g['_uid_observe'](f.runtime,f.anchors,f.proc)
+    assert out['completeness']=='partial'
+    for row in out['roles']:
+        assert row['unknown_namespace']==row['matches']
+        assert row['ra_namespace']==row['voting_namespace']==row['other_namespace']==0
+
+
+def test_uid_scan_and_time_caps(uid_proc_fixture):
+    from types import SimpleNamespace
+    f=uid_proc_fixture
+    for pid in range(103,110):f.add(pid)
+    f.g['UID_SCAN_LIMIT']=2
+    out=f.g['_uid_observe'](f.runtime,f.anchors,f.proc)
+    assert out['scanned']<=2 and out['completeness']=='partial'
+    ticks=iter([0,2]);f.g['time']=SimpleNamespace(monotonic=lambda:next(ticks))
+    out=f.g['_uid_observe'](f.runtime,f.anchors,f.proc)
+    assert out['scanned']==0 and out['completeness']=='partial'
+
+
+
+def test_uid_unverified_or_reused_endpoint_pid_stays_unknown(uid_proc_fixture):
+    from deployment.local_demo_policy import canonical
+    f=uid_proc_fixture;endpoints={kind:canonical({'container_pid':pid}) for kind,pid in [('ra',101),('voting',102)]}
+    assert f.g['_uid_anchors'](endpoints,f.proc) is None
+    f.samples[101]['start']=1000
+    anchors=f.g['_uid_anchors'](endpoints,f.proc,before=1000)
+    assert anchors['ra'][1] is None
+    f.add()
+    out=f.g['_uid_observe'](f.runtime,anchors,f.proc)
+    assert out['completeness']=='partial'
+    assert all(row['unknown_namespace']==row['matches'] for row in out['roles'])
+
+
+@pytest.mark.skipif(sys.platform!='linux' or not hasattr(os,'geteuid') or os.geteuid()!=0,reason='Linux real process origin fixture')
+def test_uid_real_live_process_origin(uid_helpers,capsys):
+    import signal,json
+    g=uid_helpers;runtime={'accounts':{'admin':[62099,62099]},'relay_accounts':{},'signer':'/unused'}
+    child=subprocess.Popen([sys.executable,'-B','-c','import time;time.sleep(60)'],user=62099,group=62099,extra_groups=[],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    fd=os.pidfd_open(child.pid)
+    try:
+        with pytest.raises(ReviewRefused) as caught:t.quiescent(runtime)
+        assert caught.value.transition_check=='quiescence_live_service_uid'
+        g['_uid_refusal_evidence'](caught.value,runtime,None)
+        out=capsys.readouterr().out
+        report=json.loads(out.split('INFO guarded_uid_origin ',1)[1])
+        assert report['completeness']=='partial' and report['matches']>=1
+        row=next(row for row in report['roles'] if row['role']=='admin')
+        assert row['unknown_namespace']==row['matches']
+        assert report['executable_identity']=='not_observed'
+    finally:signal.pidfd_send_signal(fd,signal.SIGTERM);child.wait(timeout=10);os.close(fd)
+
+
+
+def test_uid_trigger_inspection_failure_is_silent(uid_helpers,monkeypatch,capsys):
+    error=ReviewRefused('ROLE')
+    monkeypatch.setattr(t,'refusal_details',lambda *a:(_ for _ in ()).throw(ValueError('SECRET_CANARY')))
+    uid_helpers['_uid_refusal_evidence'](error,{},None)
+    assert capsys.readouterr().out==''
+
+
+
+def test_uid_actual_enrollment_hook_preserves_original(uid_helpers,capsys):
+    import ast
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from scripts.guarded_full_election_e2e import MaintenanceDiagnostics
+    source=ast.parse((ROOT/'scripts/guarded_release_integration.py').read_text())
+    call=next(n for n in ast.walk(source) if isinstance(n,ast.With) and any(isinstance(i.context_expr,ast.Call) and any(isinstance(a,ast.Constant) and a.value=='enrollment' for a in i.context_expr.args) for i in n.items))
+    error=ReviewRefused('LIFECYCLE');error.transition_check='quiescence_live_service_uid'
+    observer=Mock(side_effect=ValueError('SECRET_CANARY'));uid_helpers['_uid_observe']=observer
+    diagnostic=MaintenanceDiagnostics();manager=SimpleNamespace(enroll=Mock(side_effect=error))
+    scope=dict(self=SimpleNamespace(diagnostics=diagnostic),phase='OPEN',manager=manager,
+        old=None,old_path=None,runtime_path=None,python=None,password=None,confirmation='synthetic',
+        transition=t,_uid_refusal_evidence=uid_helpers['_uid_refusal_evidence'],runtime={},origin_anchors=None)
+    with pytest.raises(ReviewRefused) as caught:exec(compile(ast.Module(body=[call],type_ignores=[]),'actual-enrollment-evidence-hook','exec'),scope)
+    assert caught.value is error and diagnostic.first_error is error
+    assert observer.call_count==manager.enroll.call_count==1
+    out=capsys.readouterr().out;assert 'completeness' in out and 'SECRET_CANARY' not in out
