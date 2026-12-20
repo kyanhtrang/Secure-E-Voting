@@ -59,6 +59,30 @@ def exception_kind(error):
 
 
 
+FINAL_OPERATIONS=frozenset({'admin_acl','ra_auth_acl','tally_acl','voter_logout','voter_invalidation',
+    'tally_logout','publication_admin_logout','publication_admin_invalidation',
+    'controller_admin_logout','controller_admin_invalidation'})
+FINAL_HTTP_STATUSES=frozenset({200,204,400,401,403,404,409,422,429,500,503})
+
+
+@contextmanager
+def final_operation(operation,expected=None):
+    require(type(operation) is str and operation in FINAL_OPERATIONS,'CONFIG')
+    try:
+        yield
+    except BaseException as error:
+        # Reporting is best effort; never replace the primary failure.
+        try:
+            message='FAIL guarded_final operation='+operation+' exception_kind='+exception_kind(error)
+            actual=getattr(error,'http_status',None)
+            if type(expected) is int and expected in FINAL_HTTP_STATUSES:
+                message+=' expected_status='+str(expected)
+                message+=' actual_status='+(str(actual) if type(actual) is int and actual in FINAL_HTTP_STATUSES else 'unknown')
+            print(message,flush=True)
+        except BaseException:pass
+        raise
+
+
 DIAGNOSTIC_OPERATIONS = frozenset({
  'browser_shutdown','frontend_shutdown','application_shutdown','snapshot_ra','snapshot_voting',
  'endpoints','evidence','relay_shutdown','historical_identity','candidate_identity','historical_plan',
@@ -361,9 +385,12 @@ def election(node, signer, state, *, maintenance=None, validation_assets=None, *
                     directory=directory,setup=setup,factories=factories,transport=transport,evidence=evidence,mirror=mirror,
                     passwords=context['passwords'])
                 # Normal reauthentication is OUTSIDE the maintenance snapshot.
-                token=guard.http(admin_origin,'/api/v1/admin/auth/login',200,method='POST',
+                controller_session=guard.http(admin_origin,'/api/v1/admin/auth/login',200,method='POST',
                     data={'username':payload['verifiers']['admin']['username'],'password':admin_password})['access_token']
-                publication.token=token
+                publication_session=guard.http(admin_origin,'/api/v1/admin/auth/login',200,method='POST',
+                    data={'username':payload['verifiers']['admin']['username'],'password':admin_password})['access_token']
+                require(controller_session!=publication_session,'IDENTITY')
+                token,publication.token=controller_session,publication_session
                 tally_token=journey.tally_http(tally_origin,'auth/login',200,body={
                     'username':payload['verifiers']['tally']['username'],'password':tally_password})['access_token']
                 for index,(origin,_,voter,username,password) in enumerate(authenticated):
@@ -413,16 +440,24 @@ def election(node, signer, state, *, maintenance=None, validation_assets=None, *
             state[0] = 'receipts'
         journey.assert_ballots(db,election_id,voters,receipts); checkpoint(state,'receipts')
         state[0] = 'acl'
-        guard.admin_acl(db,factories['voting_admin_login'],factories['ra_election_publisher_login'])
-        journey.e2e_auth.check_acl(db.ra_auth,(db.ra_issue,factories['ra_election_publisher_login']),db.ra_fixture)
-        journey.tally_ci.check_acl(factories['voting_tally_login'],db.voting_runtime,db.voting_fixture)
+        with final_operation('admin_acl'):
+            guard.admin_acl(db,factories['voting_admin_login'],factories['ra_election_publisher_login'])
+        with final_operation('ra_auth_acl'):
+            journey.e2e_auth.check_acl(db.ra_auth,(db.ra_issue,factories['ra_election_publisher_login']),db.ra_fixture)
+        with final_operation('tally_acl'):
+            journey.tally_ci.check_acl(factories['voting_tally_login'],db.voting_runtime,db.voting_fixture)
         for origin, bearer, _, _, _ in authenticated:
-            guard.http(origin,'/api/v1/ra/auth/logout',204,method='POST',token=bearer)
-            guard.http(origin,'/api/v1/ra/auth/me',401,token=bearer)
-        journey.tally_http(tally_origin,'auth/logout',204,token=tally_token,body={})
-        for bearer in (publication.token,token):
-            guard.http(admin_origin,'/api/v1/admin/auth/logout',204,method='POST',data={},token=bearer)
-            guard.http(admin_origin,'/api/v1/admin/auth/me',401,token=bearer)
+            with final_operation('voter_logout',204):
+                guard.http(origin,'/api/v1/ra/auth/logout',204,method='POST',token=bearer)
+            with final_operation('voter_invalidation',401):
+                guard.http(origin,'/api/v1/ra/auth/me',401,token=bearer)
+        with final_operation('tally_logout',204):
+            journey.tally_http(tally_origin,'auth/logout',204,token=tally_token,body={})
+        for owner,bearer in (('publication_admin',publication.token),('controller_admin',token)):
+            with final_operation(owner+'_logout',204):
+                guard.http(admin_origin,'/api/v1/admin/auth/logout',204,method='POST',data={},token=bearer)
+            with final_operation(owner+'_invalidation',401):
+                guard.http(admin_origin,'/api/v1/admin/auth/me',401,token=bearer)
         checkpoint(state,'acl')
         # Browser/frontend contexts close before service pidfds, then the public
         # execution closure, relays and exact CI-owned DB resources (outer scope).

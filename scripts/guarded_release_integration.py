@@ -32,6 +32,42 @@ from scripts import guarded_full_election_e2e as gate
 from deployment.local_demo_policy import new_plan
 
 OLD='489af915698a0a2bd82c29ce836cd6f76ef383c6'
+ALIAS_BASELINE_COMMIT='18be6a2d5b7edc3cdf8b609f396eebeaddc109ed'
+ALIAS_BASELINE_SOURCE='scripts/guarded_full_election_e2e.py'
+ALIAS_BASELINE_BLOB='589e7f608c594ebfb877c80671075d83d3012f53'
+ALIAS_BASELINE_SHA256='a28b2fc631ef463a96ed9cefaf6acff7c92ce3874be78f82f1abfb718609697b'
+
+
+def alias_baseline(path):
+    from scripts.guarded_election_services import read_source
+    import stat
+    info=path.lstat()
+    require(info.st_uid==0 and stat.S_IMODE(info.st_mode)==0o444,'OWNERSHIP')
+    raw=read_source(path,limit=131072)
+    require(hashlib.sha256(raw).hexdigest()==ALIAS_BASELINE_SHA256,'SOURCE')
+    return raw
+
+
+def stage_alias_baseline(closure):
+    command=['git','-c','safe.directory='+str(ROOT)]
+    blob=subprocess.run(command+['rev-parse',ALIAS_BASELINE_COMMIT+':'+ALIAS_BASELINE_SOURCE],cwd=ROOT,capture_output=True,check=True).stdout.decode().strip()
+    require(blob==ALIAS_BASELINE_BLOB,'SOURCE')
+    raw=subprocess.run(command+['cat-file','blob',blob],cwd=ROOT,capture_output=True,check=True).stdout
+    require(len(raw)<=131072 and hashlib.sha256(raw).hexdigest()==ALIAS_BASELINE_SHA256,'SOURCE')
+    with tempfile.TemporaryDirectory(prefix='alias-baseline-',dir=closure.parent.path) as directory:
+        path=Path(directory)/'baseline.py'
+        with path.open('xb') as stream:stream.write(raw)
+        closure.copy(path,closure.root/'alias-baseline.py')
+    alias_baseline(closure.root/'alias-baseline.py')
+
+
+def linux_environment(public):
+    baseline=public/'alias-baseline.py'
+    alias_baseline(baseline)
+    return dict(os.environ,EVOTE_ALIAS_BASELINE_FILE=str(baseline),
+        EVOTE_TRANSITION_OLD_SOURCE=str(public/'historical'),EVOTE_TRANSITION_NEW_SOURCE=str(public/'source'),
+        EVOTE_FRONTEND_LINUX_NODE=str(public/'node'),EVOTE_TRANSITION_NATIVE_SIGNER=str(public/'signer'))
+
 
 
 def linux_tests(node,signer):
@@ -40,10 +76,9 @@ def linux_tests(node,signer):
     closure=gate.ExecutionClosure(new_plan(),signer,validation_assets=assets(node))
     try:
         public=Path(tempfile.mkdtemp(prefix='evote-public-validation-',dir='/var/lib')); public.chmod(0o755)
+        closure.verify()
         subprocess.run(['/usr/bin/cp','-a',str(closure.root)+'/.',str(public)],check=True)
-        environment=dict(os.environ,EVOTE_TRANSITION_OLD_SOURCE=str(public/'historical'),
-            EVOTE_TRANSITION_NEW_SOURCE=str(public/'source'),EVOTE_FRONTEND_LINUX_NODE=str(public/'node'),
-            EVOTE_TRANSITION_NATIVE_SIGNER=str(public/'signer'))
+        environment=linux_environment(public)
         result=public/'linux-results.xml'
         subprocess.run([str(public/'python/bin/python3'),'-I','-B','-m','pytest',
             'tests/test_local_runtime_transition.py','tests/test_runtime_review_corrections.py',
@@ -71,6 +106,7 @@ def historical_tree(destination):
 
 def assets(node):
     def stage(closure):
+        stage_alias_baseline(closure)
         tracked=subprocess.run(['git','-c','safe.directory='+str(ROOT),'ls-files','-z'],cwd=ROOT,capture_output=True,check=True).stdout.decode().split('\0')
         for name in filter(None,tracked):
             require(not Path(name).is_absolute() and '..' not in Path(name).parts,'SOURCE')

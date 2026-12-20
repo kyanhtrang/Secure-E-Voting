@@ -1153,3 +1153,166 @@ def test_fixture_process_primary_supplementary_swap_refused(monkeypatch,tmp_path
         return original(path,*args,**kwargs)
     monkeypatch.setattr(Path,'open',open_file)
     with pytest.raises(ReviewRefused):s.fixture_process(77,tmp_path)
+
+
+@pytest.mark.parametrize('operation',sorted(__import__('scripts.guarded_full_election_e2e',fromlist=['FINAL_OPERATIONS']).FINAL_OPERATIONS))
+def test_final_gate_fixed_attribution(operation,capsys):
+    from scripts import guarded_full_election_e2e as gate
+    error=RuntimeError('SECRET_CANARY')
+    with pytest.raises(RuntimeError) as caught:
+        with gate.final_operation(operation):raise error
+    assert caught.value is error
+    out=capsys.readouterr().out
+    assert 'operation='+operation+' ' in out and 'SECRET_CANARY' not in out and 'guarded_maintenance' not in out
+
+
+@pytest.mark.parametrize('actual',[401,True,'SECRET_CANARY',999,None])
+def test_final_gate_status_filter(actual,capsys):
+    from scripts import guarded_full_election_e2e as gate
+    error=AssertionError('SECRET_CANARY');error.http_status=actual
+    with pytest.raises(AssertionError) as caught:
+        with gate.final_operation('controller_admin_logout',204):raise error
+    assert caught.value is error
+    out=capsys.readouterr().out
+    assert 'expected_status=204' in out and 'actual_status='+('401' if type(actual) is int and actual==401 else 'unknown') in out
+    assert 'SECRET_CANARY' not in out
+
+
+@pytest.mark.parametrize('failure',['observer','formatter','output'])
+def test_final_gate_reporting_failure_preserves_primary(monkeypatch,failure,capsys):
+    from scripts import guarded_full_election_e2e as gate
+    class Error(Exception):
+        @property
+        def http_status(self):raise ValueError('SECRET_CANARY')
+    error=Error('SECRET_CANARY') if failure=='observer' else RuntimeError('SECRET_CANARY')
+    def fail(*a,**k):raise ValueError('SECRET_CANARY')
+    if failure=='formatter':monkeypatch.setattr(gate,'exception_kind',fail)
+    if failure=='output':monkeypatch.setattr(gate,'print',fail,raising=False)
+    with pytest.raises(type(error)) as caught:
+        with gate.final_operation('admin_acl'):raise error
+    assert caught.value is error and 'SECRET_CANARY' not in capsys.readouterr().out
+
+
+def test_final_gate_invalid_operation_refused(capsys):
+    from scripts import guarded_full_election_e2e as gate
+    with pytest.raises(ReviewRefused):
+        with gate.final_operation('SECRET_CANARY'):pytest.fail('Entered invalid operation')
+    assert 'SECRET_CANARY' not in capsys.readouterr().out
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Actual loopback Linux HTTP reproduction')
+@pytest.mark.parametrize('mode',['baseline','default','retained','partial','duplicate'])
+def test_actual_admin_refresh_and_logout_wiring(mode,monkeypatch,capsys):
+    import ast,hashlib,logging
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from backend.admin.auth import AdminAuthentication
+    from backend.admin.store import AdminError
+    from backend.admin.router import create_admin_app
+    from scripts import guarded_full_election_e2e as gate
+    from scripts import admin_voter_e2e as guard
+    from scripts.real_voting_e2e import http_service
+    if mode=='baseline':
+        path=os.environ.get('EVOTE_ALIAS_BASELINE_FILE')
+        source=__import__('scripts.guarded_release_integration',fromlist=['alias_baseline']).alias_baseline(Path(path)).decode() if path else subprocess.check_output(['git','show','18be6a2d5b7edc3cdf8b609f396eebeaddc109ed:scripts/guarded_full_election_e2e.py'],cwd=ROOT).decode()
+    else:source=(ROOT/'scripts/guarded_full_election_e2e.py').read_text()
+    tree=ast.parse(source);election=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='election')
+    retain=next(n for n in ast.walk(election) if isinstance(n,ast.FunctionDef) and n.name=='retain')
+    loop=next(n for n in ast.walk(election) if isinstance(n,ast.For) and ((isinstance(n.target,ast.Tuple) and ast.unparse(n.target)=='(owner, bearer)') if mode!='baseline' else (isinstance(n.target,ast.Name) and n.target.id=='bearer')))
+    def execute(nodes,scope):
+        wrapper=ast.FunctionDef(name='_actual_wiring',args=ast.arguments(posonlyargs=[],args=[],kwonlyargs=[],kw_defaults=[],defaults=[]),body=[ast.Global(names=['token','tally_token']),*nodes],decorator_list=[])
+        exec(compile(ast.fix_missing_locations(ast.Module(body=[wrapper],type_ignores=[])),'actual-harness-wiring','exec'),scope)
+        scope['_actual_wiring']()
+    class Store:
+        def __init__(self):self.active=set();self.actor=uuid4()
+        def call(self,name,*args):
+            digest=args[-1]
+            if name=='login':self.active.add(digest)
+            elif digest not in self.active:raise AdminError(401)
+            elif name=='logout':self.active.remove(digest);return None
+            return {'admin_id':str(self.actor),'role':'ELECTION_ADMIN'}
+    store=Store();salt=bytes(16);password='synthetic-only';username='synthetic-admin'
+    digest=hashlib.scrypt(password.encode(),salt=salt,n=2**14,r=8,p=1,dklen=32)
+    auth=lambda:AdminAuthentication(store,store.actor,username,salt,digest)
+    statuses=[];calls=[0];voter_refresh=[];tally_refresh=[]
+    with http_service(create_admin_app(SimpleNamespace(auth=auth()))) as origin:
+        def login():return guard.http(origin,'/api/v1/admin/auth/login',200,method='POST',data={'username':username,'password':password})['access_token']
+        token,pub=login(),login()
+    with http_service(create_admin_app(SimpleNamespace(auth=auth()))) as origin:
+        def request(*a,**k):
+            if '/ra/' in a[1]:voter_refresh.append(a[1]);return {'access_token':'synthetic-voter-refreshed'}
+            if a[1].endswith('/login'):
+                calls[0]+=1
+                if mode=='partial' and calls[0]==2:raise RuntimeError('SECRET_CANARY')
+                if mode=='duplicate':return {'access_token':token}
+            try:r=guard.http(*a,**k);statuses.append(a[2]);return r
+            except AssertionError as e:statuses.append(e.http_status);raise
+        def tally(*a,**k):tally_refresh.append(a[1]);return {'access_token':'synthetic-tally-refreshed'}
+        scope=dict(guard=SimpleNamespace(http=request),journey=SimpleNamespace(tally_http=tally),final_operation=gate.final_operation,require=gate.require,admin_origin=origin,token=token,publication=SimpleNamespace(token=pub),payload={'verifiers':{'admin':{'username':username},'tally':{'username':'synthetic'}}},admin_password=password,tally_password=password,tally_token='old',tally_origin=origin,authenticated=[(origin,'old',None,username,password)],maintenance=lambda *a,**k:None,phase='OPEN')
+        scope.update({n:None for n in ('plan','custody_setup','apps','closure','directory','setup','factories','transport','evidence','mirror')});scope['context']={'passwords':{}}
+        refresh=[n for n in retain.body if not isinstance(n,ast.Nonlocal)]
+        if mode in ('partial','duplicate'):
+            with pytest.raises(RuntimeError if mode=='partial' else ReviewRefused):execute(refresh,scope)
+            assert scope['token']==token and scope['publication'].token==pub and not tally_refresh and not voter_refresh
+        else:
+            if mode!='default':
+                for phase in ('OPEN','CLOSED','TALLIED','PUBLISHED'):
+                    scope['phase']=phase;execute(refresh,scope)
+                    assert (scope['token']==scope['publication'].token)==(mode=='baseline')
+                assert len(tally_refresh)==len(voter_refresh)==4
+            statuses.clear()
+            if mode=='baseline':
+                with pytest.raises(AssertionError):execute([loop],scope)
+                assert statuses==[204,401,401]
+            else:
+                execute([loop],scope);assert statuses==[204,401,204,401]
+    assert 'SECRET_CANARY' not in capsys.readouterr().out
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Linux asset ownership and no-follow controls')
+@pytest.mark.parametrize('mode',['missing','modified','wrong','writable','symlink'])
+def test_alias_asset_refused(tmp_path,mode):
+    from scripts import guarded_release_integration as release
+    path=tmp_path/'alias-baseline.py'
+    if mode!='missing':
+        path.write_bytes(b'altered-baseline');path.chmod(0o444)
+    if mode=='writable':path.chmod(0o644)
+    if mode=='symlink':
+        target=tmp_path/'target';path.rename(target);path.symlink_to(target)
+    with pytest.raises((ReviewRefused,OSError)):release.linux_environment(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Actual Linux clean-export subprocess')
+def test_linux_tests_supplies_verified_alias_asset(tmp_path,monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+    from scripts import guarded_release_integration as release
+    from scripts import guarded_election_services as services
+    source=Path(os.environ['EVOTE_ALIAS_BASELINE_FILE'])
+    closure_root=tmp_path/'code';closure_root.mkdir()
+    shutil.copytree(ROOT,closure_root/'source',ignore=shutil.ignore_patterns('__pycache__','.pytest_cache','.git'))
+    closure=SimpleNamespace(root=closure_root,verify=lambda:release.alias_baseline(closure_root/'alias-baseline.py'),closed=False)
+    def close():closure.closed=True
+    closure.close=close
+    # Same public file registration/copy semantics; no private runtime fixture.
+    writer=services.ExecutionClosure.__new__(services.ExecutionClosure)
+    writer.root=closure_root;writer.records={closure_root:services.identity(closure_root)};writer.digests={}
+    writer.copy(source,closure_root/'alias-baseline.py')
+    monkeypatch.setattr(release.gate,'ExecutionClosure',lambda *a,**k:closure)
+    monkeypatch.setattr(release,'new_plan',lambda:{})
+    public=tmp_path/'public';public.mkdir()
+    monkeypatch.setattr(release.tempfile,'mkdtemp',lambda **k:str(public))
+    run=subprocess.run;observed=[]
+    def execute(command,*a,**kw):
+        if '-m' in command and 'pytest' in command:
+            assert kw['env']['EVOTE_ALIAS_BASELINE_FILE']==str(public/'alias-baseline.py')
+            assert not (public/'source/.git').exists()
+            assert release.alias_baseline(Path(kw['env']['EVOTE_ALIAS_BASELINE_FILE']))==release.alias_baseline(source)
+            observed.append(True)
+            # Focus only the mandatory baseline regression through the real
+            # linux_tests environment/cwd/XML path; dependencies use test Python.
+            command=[sys.executable,'-B','-m','pytest','-p','no:cacheprovider','tests/test_release_compatibility.py','-k','actual_admin_refresh_and_logout_wiring and baseline','-q',command[-1]]
+        return run(command,*a,**kw)
+    monkeypatch.setattr(release.subprocess,'run',execute)
+    release.linux_tests(Path('/unused-node'),Path('/unused-signer'))
+    assert observed==[True] and closure.closed
