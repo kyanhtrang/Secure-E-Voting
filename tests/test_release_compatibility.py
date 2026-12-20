@@ -508,3 +508,163 @@ def test_actual_start_invalid_receipt_admission(actual_launch_lab,mismatch):
     with pytest.raises(ReviewRefused):lab.controller(receipt).start('admin_transitions',invalid)
     assert len(lab.calls)==count
     s.transition_start(resumed,receipt)  # Invalid admission did not spend it.
+
+
+@pytest.mark.parametrize('code',sorted(__import__('deployment.local_demo_policy',fromlist=['CODES']).CODES)+['SECRET_CANARY',None,[],{}])
+def test_refusal_metadata_allowlists(code,capsys):
+    from scripts.guarded_full_election_e2e import MaintenanceDiagnostics
+    from deployment.local_demo_policy import CODES
+    error=ReviewRefused();error.code=code;error.transition_check=['SECRET_CANARY'];error.probe_check='SECRET_CANARY';error.probe_code={}
+    d=MaintenanceDiagnostics()
+    with pytest.raises(ReviewRefused):
+        with d.operation('OPEN','enrollment'):raise error
+    d.report(error);out=capsys.readouterr().out
+    assert 'SECRET_CANARY' not in out and 'check=unknown' in out
+    expected=code if type(code) is str and code in CODES else 'UNKNOWN'
+    assert 'refusal_code='+expected in out
+
+
+@pytest.mark.parametrize('check',sorted(t.REFUSAL_CHECKS))
+def test_fixed_refusal_check_tags(check,capsys):
+    from scripts.guarded_full_election_e2e import MaintenanceDiagnostics
+    d=MaintenanceDiagnostics();error=ReviewRefused('IDENTITY')
+    with pytest.raises(ReviewRefused) as caught:
+        with d.operation('OPEN','enrollment'),t.diagnostic_check(check):raise error
+    assert caught.value is error
+    d.report(error);out=capsys.readouterr().out
+    assert 'check='+check in out and 'refusal_code=IDENTITY' in out
+
+
+def test_propagated_vs_independent_diagnostics(capsys):
+    from scripts.guarded_full_election_e2e import MaintenanceDiagnostics
+    d=MaintenanceDiagnostics();error=ReviewRefused('ROLE')
+    with pytest.raises(ReviewRefused):
+        with d.operation('OPEN','generations'):
+            with d.operation('OPEN','enrollment'):raise error
+    with pytest.raises(ValueError):d.call('OPEN','manager_cleanup',lambda:(_ for _ in ()).throw(ValueError('SECRET_CANARY')))
+    d.report(ValueError('SECRET_CANARY'));out=capsys.readouterr().out
+    assert 'attribution=propagated' in out and 'attribution=independent' in out
+    assert 'FAIL guarded_maintenance phase=OPEN operation=enrollment' in out
+    assert 'refusal_code=ROLE' in out and 'SECRET_CANARY' not in out
+
+
+@pytest.mark.parametrize('failure',['description','construction','enrollment'])
+def test_actual_enrollment_description_order(failure,tmp_path,capsys,monkeypatch):
+    import ast
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from scripts.guarded_full_election_e2e import MaintenanceDiagnostics
+    source=ast.parse((ROOT/'scripts/guarded_release_integration.py').read_text())
+    approval=next(n for n in ast.walk(source) if isinstance(n,ast.FunctionDef) and n.name=='approval')
+    parent=next(n for n in ast.walk(source) if isinstance(n,ast.FunctionDef) and n.name=='__call__')
+    confirmation=next(n for n in ast.walk(parent) if isinstance(n,ast.Assign) and any(isinstance(v,ast.Name) and v.id=='confirmation' for v in n.targets))
+    call=next(n for n in ast.walk(parent) if isinstance(n,ast.With) and any(isinstance(i.context_expr,ast.Call) and any(isinstance(a,ast.Constant) and a.value=='enrollment' for a in i.context_expr.args) for i in n.items))
+    manager=object.__new__(t.Generations);manager.root=tmp_path;(tmp_path/'nonempty').write_text('synthetic')
+    manager.describe=Mock(return_value={})
+    if failure=='description':manager.describe.side_effect=ReviewRefused('SOURCE')
+    canonical_fn=__import__('deployment.local_demo_policy',fromlist=['canonical']).canonical
+    if failure=='construction':canonical_fn=Mock(side_effect=ValueError('SECRET_CANARY'))
+    original=manager.enroll;manager.enroll=Mock(wraps=original)
+    d=MaintenanceDiagnostics();scope=dict(self=SimpleNamespace(diagnostics=d),phase='OPEN',manager=manager,python=None,transition=t,canonical=canonical_fn,old=None,old_path=None,runtime_path=None,password=None)
+    exec(compile(ast.Module(body=[approval],type_ignores=[]),'actual-approval','exec'),scope)
+    with pytest.raises((ReviewRefused,ValueError)):
+        exec(compile(ast.Module(body=[confirmation,call],type_ignores=[]),'actual-enrollment-call','exec'),scope)
+    assert manager.enroll.call_count==(1 if failure=='enrollment' else 0)
+    expected={'description':'authorization_description','construction':'authorization_construction','enrollment':'enrollment'}[failure]
+    assert d.first[1]==expected
+    if failure=='enrollment':assert d.first_error.transition_check=='enroll_guard_2'
+    d.report(d.first_error);out=capsys.readouterr().out
+    assert 'SECRET_CANARY' not in out
+    if failure!='enrollment':assert 'operation=enrollment' not in out
+
+
+@pytest.mark.skipif(sys.platform!='linux' or not hasattr(os,'geteuid') or os.geteuid()!=0 or not os.environ.get('EVOTE_TRANSITION_NEW_SOURCE'),reason='Explicit isolated Linux live UID check')
+def test_real_quiescence_uid_attribution():
+    import signal
+    runtime={'accounts':{'synthetic':[62099,62099]},'relay_accounts':{},'signer':'/unused'}
+    child=subprocess.Popen([sys.executable,'-B','-c','import time;time.sleep(60)'],user=62099,group=62099,extra_groups=[],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    fd=os.pidfd_open(child.pid)
+    try:
+        with pytest.raises(ReviewRefused) as caught:t.quiescent(runtime)
+        assert caught.value.code=='LIFECYCLE'
+        assert caught.value.transition_check=='quiescence_live_service_uid'
+    finally:
+        # Only this exclusive synthetic child is stopped AFTER the refusal.
+        signal.pidfd_send_signal(fd,signal.SIGTERM);child.wait(timeout=10);os.close(fd)
+    t.quiescent(runtime)
+
+
+from tests.test_local_runtime_transition import lab,releases
+from tests.test_guarded_full_election import materials
+
+@pytest.mark.skipif(sys.platform!='linux' or not hasattr(os,'geteuid') or os.geteuid()!=0 or not os.environ.get('EVOTE_TRANSITION_OLD_SOURCE'),reason='Explicit clean source probe fixture')
+def test_real_probe_executable_attribution(lab):
+    import json
+    from deployment.local_demo_policy import canonical
+    runtime=json.loads(lab['runtime_path'].read_bytes());runtime['signer_digest']='0'*64
+    lab['runtime_path'].write_bytes(canonical(runtime))
+    with pytest.raises(ReviewRefused) as caught:t.probe(lab['old'],lab['python'],'contract',lab['plan_path'],lab['runtime_path'])
+    info=t.refusal_details(caught.value)
+    assert info['refusal_code']=='SOURCE' and info['probe_code']=='SOURCE'
+    assert info['probe_check']=='executable_signer'
+
+
+@pytest.mark.parametrize('stderr',[b'EVOTE_PROBE_DIAGNOSTIC {"check":"SECRET_CANARY","code":"SECRET_CANARY"}',b'SECRET_CANARY',b'EVOTE_PROBE_DIAGNOSTIC {"check":[],"code":{}}'])
+def test_probe_diagnostic_frame_never_approves_or_leaks(monkeypatch,stderr,capsys):
+    from types import SimpleNamespace
+    from scripts.guarded_full_election_e2e import MaintenanceDiagnostics
+    release={'root':'/synthetic','revision':'a'*40}
+    monkeypatch.setattr(t,'identity',lambda *a:release)
+    monkeypatch.setattr(t.subprocess,'run',lambda *a,**k:SimpleNamespace(returncode=1,stdout=b'',stderr=stderr))
+    d=MaintenanceDiagnostics()
+    with pytest.raises(ReviewRefused) as caught:
+        with d.operation('OPEN','authorization_description'):t.probe(release,Path('/synthetic/python'),'validate')
+    assert caught.value.code=='SOURCE'
+    d.report(caught.value);out=capsys.readouterr().out
+    assert 'SECRET_CANARY' not in out and 'probe_check=unknown' in out
+
+
+@pytest.mark.parametrize('cause',['listener','runtime_command'])
+@pytest.mark.skipif(sys.platform!='linux' or not hasattr(os,'geteuid') or os.geteuid()!=0 or not os.environ.get('EVOTE_TRANSITION_NEW_SOURCE'),reason='Explicit isolated Linux guard attribution')
+def test_other_quiescence_attribution(monkeypatch,cause):
+    original=Path.read_text
+    def text(path,*a,**k):
+        if path==Path('/proc/net/tcp'):
+            return 'header\n0: 0100007F:1F40 00000000:0000 0A\n' if cause=='listener' else 'header\n'
+        if path==Path('/proc/net/tcp6'):return 'header\n'
+        return original(path,*a,**k)
+    monkeypatch.setattr(Path,'read_text',text)
+    if cause=='runtime_command':monkeypatch.setattr(t,'runtime_command',lambda *a:True)
+    with pytest.raises(ReviewRefused) as caught:t.quiescent({'accounts':{},'relay_accounts':{},'signer':'/unused'})
+    assert caught.value.transition_check==('quiescence_listener' if cause=='listener' else 'quiescence_runtime_command')
+
+
+
+def test_primary_and_independent_cleanup_teardown_details(capsys):
+    from scripts.guarded_full_election_e2e import MaintenanceDiagnostics
+    d=MaintenanceDiagnostics();primary=ReviewRefused('ROLE');cleanup=ReviewRefused('OWNERSHIP')
+    primary.teardown_slot='admin';primary.teardown_operation='process_exit'
+    cleanup.teardown_slot='controller';cleanup.teardown_operation='journal'
+    with pytest.raises(ReviewRefused):
+        with d.operation('OPEN','enrollment'):raise primary
+    with pytest.raises(ReviewRefused):
+        with d.operation('OPEN','manager_cleanup'):raise cleanup
+    d.report(cleanup);out=capsys.readouterr().out
+    assert 'teardown_slot=admin operation=process_exit' in out
+    assert 'teardown_slot=controller operation=journal' in out
+    assert 'refusal_code=ROLE' in out and 'refusal_code=OWNERSHIP' in out
+
+
+
+def test_independent_cleanup_propagation_is_not_double_counted(capsys):
+    from scripts.guarded_full_election_e2e import MaintenanceDiagnostics
+    d=MaintenanceDiagnostics();primary=ReviewRefused('ROLE');cleanup=ReviewRefused('OWNERSHIP')
+    with pytest.raises(ReviewRefused):
+        with d.operation('OPEN','enrollment'):raise primary
+    with pytest.raises(ReviewRefused):
+        with d.operation('OPEN','generations'):
+            with d.operation('OPEN','manager_cleanup'):raise cleanup
+    d.report(cleanup);out=capsys.readouterr().out
+    assert out.count('attribution=independent')==1
+    assert out.count('attribution=propagated')==1
+    assert 'FAIL guarded_maintenance phase=OPEN operation=enrollment' in out

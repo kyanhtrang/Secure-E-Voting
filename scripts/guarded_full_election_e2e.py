@@ -64,11 +64,11 @@ DIAGNOSTIC_OPERATIONS = frozenset({
  'endpoints','evidence','relay_shutdown','historical_identity','candidate_identity','historical_plan',
  'runtime_contract','fixtures','custody','registry','generations','enrollment','preparation','activation',
  'boot_reapproval','rollback_target','rollback','restored_custody','relay_restart','sql_resource_compare',
- 'evidence_compare','credentials','application_reinitialize','slot_restart','manager_cleanup'})
+ 'evidence_compare','credentials','application_reinitialize','slot_restart','manager_cleanup','authorization_description','authorization_construction'})
 
 class MaintenanceDiagnostics:
     """Fixed public labels only; retain the first failure across cleanup."""
-    def __init__(self): self.first = None; self.secondary = []
+    def __init__(self): self.first = None; self.secondary = []; self.first_error = None; self.secondary_errors = []
 
     @contextmanager
     def operation(self, phase, operation):
@@ -76,8 +76,10 @@ class MaintenanceDiagnostics:
         try:
             yield
         except BaseException as error:
-            if self.first is None: self.first = (phase,operation,exception_kind(error))
-            elif len(self.secondary)<32: self.secondary.append((phase,operation,exception_kind(error)))
+            if self.first is None:
+                self.first = (phase,operation,exception_kind(error)); self.first_error = error
+            elif len(self.secondary)<32:
+                self.secondary.append((phase,operation,exception_kind(error))); self.secondary_errors.append(error)
             raise
         else:
             print('PASS guarded_maintenance phase='+phase+' operation='+operation,flush=True)
@@ -86,12 +88,20 @@ class MaintenanceDiagnostics:
         with self.operation(phase,operation): return function(*args,**kwargs)
 
     def report(self, error):
+        from deployment.local_runtime_transition import refusal_details
+        def detail(value):
+            return ''.join(' '+key+'='+item for key,item in refusal_details(value).items())
         if self.first is not None:
             phase,operation,kind = self.first
-            print('FAIL guarded_maintenance phase='+phase+' operation='+operation+' exception_kind='+kind,flush=True)
-        for phase,operation,kind in self.secondary:
-            print('INFO guarded_maintenance relation=secondary phase='+phase+' operation='+operation+' exception_kind='+kind,flush=True)
-        teardown_diagnostics(error)
+            print('FAIL guarded_maintenance phase='+phase+' operation='+operation+' exception_kind='+kind+detail(self.first_error),flush=True)
+        seen_errors = {id(self.first_error)}
+        for index,(phase,operation,kind) in enumerate(self.secondary):
+            propagated = id(self.secondary_errors[index]) in seen_errors
+            seen_errors.add(id(self.secondary_errors[index]))
+            print('INFO guarded_maintenance relation=secondary phase='+phase+' operation='+operation+' exception_kind='+kind+' attribution='+('propagated' if propagated else 'independent')+detail(self.secondary_errors[index]),flush=True)
+        teardown_diagnostics(self.first_error if self.first_error is not None else error)
+        if self.first_error is not None and error is not self.first_error:
+            teardown_diagnostics(error)
 
 
 def teardown_diagnostics(error):

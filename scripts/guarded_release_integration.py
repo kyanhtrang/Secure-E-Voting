@@ -181,9 +181,13 @@ class Continuity:
             # resource/crypto/authorization/ownership check is bypassed.
             with self.diagnostics.operation(phase,'generations'), patch.object(transition,'guest_check',guest),patch.object(transition,'observe_boot',observe),manager.locked():
                 def approval(action,**args):
-                    request=manager.describe(action,python,**args); return action+' '+transition.digest(canonical(request))
+                    with self.diagnostics.operation(phase,'authorization_description'):
+                        request=manager.describe(action,python,**args)
+                    with self.diagnostics.operation(phase,'authorization_construction'):
+                        return action+' '+transition.digest(canonical(request))
+                confirmation=approval('ENROLL',release=old,plan_path=old_path,runtime_path=runtime_path)
                 with self.diagnostics.operation(phase,'enrollment'):
-                    enrolled=manager.enroll(old,old_path,runtime_path,python,password,approval('ENROLL',release=old,plan_path=old_path,runtime_path=runtime_path))
+                    enrolled=manager.enroll(old,old_path,runtime_path,python,password,confirmation)
                 with self.diagnostics.operation(phase,'preparation'):
                     prepared=manager.prepare(new,python,password,approval('PREPARE',release=new))
                 with self.diagnostics.operation(phase,'activation'):
