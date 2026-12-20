@@ -295,7 +295,11 @@ def election(node, signer, state, *, maintenance=None, validation_assets=None, *
                 data={'username':payload['verifiers']['voter_a']['username'],
                       'password':credentials['voter_a'].get_secret_value()})['access_token']
         state[0] = 'open_interrupted'
-        transitions = apps.start('admin_transitions',config('admin',election_bundle=bundle))
+        transition_config=config('admin',election_bundle=bundle)
+        if maintenance is not None:
+            from scripts.guarded_election_services import transition_binding
+            transition_config['transition_checkpoint']=dict(start='INITIAL',stop='OPEN',binding=transition_binding(transition_config))
+        transitions = apps.start('admin_transitions',transition_config)
         guard.http(transitions,base+'/open',503,method='POST',data={},token=token)
         guard.policy_state(db,election_id,'OPEN',False,None)
         with db.ra_fixture() as conn:

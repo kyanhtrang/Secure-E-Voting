@@ -116,6 +116,9 @@ class Continuity:
         launches,ports=dict(apps.launches),dict(apps.listen_ports)
         with self.diagnostics.operation(phase,'application_shutdown'):
             apps.close()
+            receipt=apps.transition_receipt
+            from scripts.guarded_election_services import transition_resume
+            launches=transition_resume(launches,receipt,phase)
         before={kind:self.diagnostics.call(phase,'snapshot_'+kind,snapshot,c['setup'],kind) for kind in ('ra','voting')}
         with self.diagnostics.operation(phase,'endpoints'):
             endpoints={kind:canonical(vars(transport._collect(kind))) for kind in ('ra','voting')}
@@ -218,7 +221,7 @@ class Continuity:
                         factory=connection_factory(plan,service,role,SecretStr(restored['passwords'][role]),boundary=lambda kind=kind:transport.verify(kind))
                         with factory(): pass
         with self.diagnostics.operation(phase,'application_reinitialize'):
-            apps.__init__(plan,transport,closure,c['directory']/('restarted-'+phase+'.jsonl'),listen_ports=ports)
+            apps.__init__(plan,transport,closure,c['directory']/('restarted-'+phase+'.jsonl'),listen_ports=ports,continuation=receipt)
         with self.diagnostics.operation(phase,'slot_restart'):
             for slot,config in launches.items(): apps.start(slot,config)
         self.phases.append(phase)

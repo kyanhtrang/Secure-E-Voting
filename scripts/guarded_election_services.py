@@ -130,13 +130,70 @@ def public_sources(tracked):
     return sources
 
 
+
+_CONTINUATION_KEY = object()
+
+class TransitionContinuation:
+    """Root-memory receipt issued only after every owned child stopped cleanly."""
+    __slots__ = ('_key','binding','checkpoint','_state','_lock')
+    def __init__(self, key, binding, checkpoint):
+        require(key is _CONTINUATION_KEY,'LIFECYCLE')
+        self._key,self.binding,self.checkpoint=key,binding,checkpoint
+        self._state = 'fresh'
+        self._lock = threading.Lock()
+
+    def reserve(self, config):
+        # Revalidate atomically: inspection alone must never spend a receipt.
+        with self._lock:
+            transition_start(config,self)
+            self._state = 'spent'
+
+
+def transition_binding(config):
+    from deployment.local_demo_policy import canonical
+    return hashlib.sha256(canonical([config['plan'],config['election_bundle']])).hexdigest()
+
+
+def transition_contract(config):
+    value=config.get('transition_checkpoint')
+    if value is None: return dict(start='INITIAL',stop='COMPLETE',binding=transition_binding(config))
+    require(type(value) is dict and set(value)=={'start','stop','binding'},'CONFIG')
+    require((value['start'],value['stop']) in {('INITIAL','OPEN'),('OPEN','COMPLETE'),('COMPLETE','COMPLETE')}
+            and value['binding']==transition_binding(config),'LIFECYCLE')
+    return value
+
+
+def transition_start(config, receipt=None):
+    contract=transition_contract(config)
+    if contract['start']!='INITIAL':
+        require(type(receipt) is TransitionContinuation and receipt._key is _CONTINUATION_KEY
+            and receipt.binding==contract['binding'] and receipt.checkpoint==contract['start']
+            and receipt._state=='fresh','LIFECYCLE')
+    else: require(receipt is None,'LIFECYCLE')
+    return contract
+
+
+def transition_resume(launches, receipt, phase):
+    require(phase in {'OPEN','CLOSED','TALLIED','PUBLISHED'},'CONFIG')
+    require(type(receipt) is TransitionContinuation and receipt._key is _CONTINUATION_KEY,'LIFECYCLE')
+    config=dict(launches['admin_transitions'])
+    previous=transition_contract(config)
+    expected='OPEN' if phase=='OPEN' else 'COMPLETE'
+    require(receipt.checkpoint==expected==previous['stop'] and receipt.binding==previous['binding'],'LIFECYCLE')
+    config['transition_checkpoint']=dict(start=expected,stop='COMPLETE',binding=receipt.binding)
+    transition_start(config,receipt)
+    return dict(launches,admin_transitions=config)
+
+
 def launch_configuration(slot, config):
     """Refuse extra capabilities BEFORE sending any bytes to a service UID."""
     require(slot in SLOTS and type(config) is dict, 'CONFIG')
     service = SLOTS[slot]
     extra = ({'signer','signer_digest','election_bundle'} if service in {'ra_a','ra_b'} else
         {'evidence_directory'} if service in {'tally','publisher'} else set())
-    if slot == 'admin_transitions': extra = {'election_bundle'}
+    if slot == 'admin_transitions':
+        extra = {'election_bundle'} | ({'transition_checkpoint'} if 'transition_checkpoint' in config else set())
+        transition_contract(config)
     if slot == 'admin_outsider': extra = extra | {'test_principal'}
     require(set(config) == {'service','plan','package'}|extra and config['service'] == service, 'ASSET_BOUNDARY')
     validate_plan(config['plan'])
@@ -476,12 +533,14 @@ class ExecutionClosure:
 
 class Applications:
     """No adoption, numeric-PID signalling, Docker access or shared credentials."""
-    def __init__(self, plan, transport, closure, journal, *, listen_ports=None):
+    def __init__(self, plan, transport, closure, journal, *, listen_ports=None, continuation=None):
         authorize(); validate_plan(plan); closure.verify()
         self.listen_ports = {} if listen_ports is None else dict(listen_ports)
         require(set(self.listen_ports) <= set(SLOTS) and all(type(port) is int and 0 < port < 65536
             for port in self.listen_ports.values()) and len(set(self.listen_ports.values())) == len(self.listen_ports),'CONFIG')
         self.launches = {}
+        self.continuation = continuation
+        self.transition_receipt = None
         with closure_check('accounts'):
             import pwd, grp
             self.plan, self.containers, self.closure = plan, transport, closure
@@ -527,11 +586,14 @@ class Applications:
         authorize(); self.closure.verify()
         require(not self.closed and slot in SLOTS and slot not in self.children, 'LIFECYCLE')
         service = launch_configuration(slot,config)
+        if slot == 'admin_transitions': transition_start(config,self.continuation)
         require(config['plan'] == self.plan, 'IDENTITY')
         for role in SERVICES[service]['roles']:
             from deployment.local_demo_policy import ROLE_DATABASE
             self.containers.verify(ROLE_DATABASE[role])
         uid, gid = self.accounts[service]
+        if slot == 'admin_transitions' and self.continuation is not None:
+            self.continuation.reserve(config)  # Before sockets, subprocesses or private configuration.
         parent, channel = socket.socketpair()
         listener = socket.socket(); listener.bind(('127.0.0.1', self.listen_ports.get(slot,0))); listener.listen(64)
         raw = json.dumps(config, separators=(',',':')).encode()+b'\n'
@@ -615,6 +677,10 @@ class Applications:
         if failures:
             self.close_failure = LifecycleFailure(failures,preserve_resources=bool(self.children))
             raise self.close_failure
+        config=getattr(self,'launches',{}).get('admin_transitions')
+        if config is not None:
+            contract=transition_contract(config)
+            self.transition_receipt=TransitionContinuation(_CONTINUATION_KEY,contract['binding'],contract['stop'])
 
     @contextmanager
     def public_child(self, command, *, env=None, cwd=None):
@@ -689,13 +755,17 @@ class Applications:
 
 class InterruptedPublisher:
     """Private hosted Admin slot: roll back exactly the first OPEN and CLOSE RPCs."""
-    def __init__(self, connect, election, digest, actor):
+    def __init__(self, connect, election, digest, actor, *, checkpoint=None):
         from backend.admin.store import RAPublisherStore
         self.real = RAPublisherStore(connect)
         self.target = election, digest, actor
         self.failed = False
         self.step = 0
         self.prepared = False
+        self.checkpoint = checkpoint
+        if checkpoint is not None:
+            require(checkpoint[0] in {'INITIAL','OPEN','COMPLETE'} and checkpoint in {('INITIAL','OPEN'),('OPEN','COMPLETE'),('COMPLETE','COMPLETE')},'LIFECYCLE')
+            self.step = {'INITIAL':0,'OPEN':2,'COMPLETE':4}[checkpoint[0]]
 
     def prepare(self, election, raw, signature, spki, reference, actor):
         require((election, hashlib.sha256(raw).digest(), actor) == self.target
@@ -748,6 +818,11 @@ class InterruptedPublisher:
         if inject: raise AdminError(503)
         return result
 
+    def verify_checkpoint(self):
+        require(self.checkpoint is not None,'LIFECYCLE')
+        expected={'OPEN':2,'COMPLETE':4}[self.checkpoint[1]]
+        require(not self.failed and not self.prepared and self.step==expected,'LIFECYCLE')
+
     def verify_complete(self):
         require(not self.failed and self.step == 4 and not self.prepared, 'LIFECYCLE')
 
@@ -778,6 +853,8 @@ def worker():
         config = strict_json(raw); del raw
         require(launch_configuration(slot,config) == service, 'CONFIG')
         outsider = config.pop('test_principal') if slot == 'admin_outsider' else None
+        checkpoint=transition_contract(config) if slot=='admin_transitions' else None
+        explicit_checkpoint=config.pop('transition_checkpoint',None)
         transition = config.pop('election_bundle') if slot == 'admin_transitions' else None
         validate_configuration(config, service)
         def request_stop():
@@ -820,8 +897,9 @@ def worker():
                     from backend.crypto.credential_protocol import verify_manifest
                     election = transition['manifest']['election_id']
                     _,digest = verify_manifest(transition,b64decode(package['public']['manifest_signing']['pin'],32),election)
-                    publisher = InterruptedPublisher(connect,UUID(election),bytes.fromhex(digest),UUID(principal))
-                    resources.callback(publisher.verify_complete)
+                    publisher = InterruptedPublisher(connect,UUID(election),bytes.fromhex(digest),UUID(principal),
+                        checkpoint=None if explicit_checkpoint is None else (checkpoint['start'],checkpoint['stop']))
+                    resources.callback(publisher.verify_complete if explicit_checkpoint is None else publisher.verify_checkpoint)
                 app = create_admin_app(AdminService(auth,store,publisher,
                     ManifestAuthority(private_key(package,'manifest_signing'),b64decode(package['public']['manifest_signing']['pin'],32)),
                     public_keyset(config['plan'],package['public'])))

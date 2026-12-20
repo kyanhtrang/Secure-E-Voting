@@ -223,3 +223,288 @@ def test_actual_credential_loop_nonfinal_failure(actual_credential_loop,capsys):
     assert 'operation=custody exception_kind=value_error' in out
     assert 'relation=secondary phase=OPEN operation=credentials' in out
     assert 'SECRET_CANARY' not in out and 'PASS guarded_maintenance' not in out
+
+
+@pytest.mark.parametrize('start,stop,step,failed,prepared,valid',[
+ ('INITIAL','OPEN',2,False,False,True),('OPEN','COMPLETE',4,False,False,True),
+ ('COMPLETE','COMPLETE',4,False,False,True),('INITIAL','OPEN',1,False,False,False),
+ ('INITIAL','OPEN',3,False,False,False),('INITIAL','OPEN',2,True,False,False),
+ ('INITIAL','OPEN',2,False,True,False),('OPEN','COMPLETE',2,False,False,False),
+ ('OPEN','COMPLETE',3,False,False,False)])
+def test_transition_checkpoint_strict(start,stop,step,failed,prepared,valid):
+    from scripts.guarded_election_services import InterruptedPublisher
+    value=object.__new__(InterruptedPublisher);value.checkpoint=(start,stop)
+    value.step,value.failed,value.prepared=step,failed,prepared
+    if valid:value.verify_checkpoint()
+    else:
+        with pytest.raises(ReviewRefused):value.verify_checkpoint()
+    if step!=4 or failed or prepared:
+        with pytest.raises(ReviewRefused):value.verify_complete()
+    else:value.verify_complete()
+
+
+def test_actual_transition_restart_wiring(monkeypatch):
+    import io
+    from scripts import guarded_election_services as services
+    from types import SimpleNamespace
+    monkeypatch.setattr(services,'authorize',lambda:None)
+    config={'plan':{'profile':'synthetic'},'election_bundle':{'manifest':'synthetic'}}
+    binding=services.transition_binding(config)
+    config['transition_checkpoint']={'start':'INITIAL','stop':'OPEN','binding':binding}
+    # Real Applications.close issues the receipt only after the all-child
+    # shutdown success boundary. No SQL/real process coverage is claimed here.
+    app=object.__new__(services.Applications)
+    def stopped(config):
+        app.closed=False;app.children={};app.responses={};app.close_failure=None
+        app.registry=io.StringIO();app.launches={'admin_transitions':config};app.close()
+        return app.transition_receipt
+    services.transition_start(config)
+    receipt=stopped(config)
+    for phase in ('OPEN','CLOSED','TALLIED','PUBLISHED'):
+        launches=services.transition_resume({'admin_transitions':config},receipt,phase)
+        config=launches['admin_transitions'];services.transition_start(config,receipt)
+        assert config['transition_checkpoint']['start']==('OPEN' if phase=='OPEN' else 'COMPLETE')
+        assert config['transition_checkpoint']['stop']=='COMPLETE'
+        receipt=stopped(config)
+    for bad in (None,object()):
+        with pytest.raises(ReviewRefused):services.transition_resume({'admin_transitions':config},bad,'PUBLISHED')
+        with pytest.raises(ReviewRefused):services.transition_start(config,bad)
+    with pytest.raises(ReviewRefused):services.transition_resume({'admin_transitions':config},receipt,'OPEN')
+    changed=dict(config,plan={'profile':'different'})
+    with pytest.raises(ReviewRefused):services.transition_start(changed,receipt)
+    with pytest.raises(ReviewRefused):services.TransitionContinuation(object(),binding,'OPEN')
+
+
+@pytest.mark.parametrize('value',[{'start':'INITIAL','stop':'COMPLETE','binding':'bad'},
+ {'start':2,'stop':'OPEN','binding':'bad'}, {'start':'UNKNOWN','stop':'OPEN','binding':'bad'},
+ {'start':'INITIAL','stop':'OPEN','binding':'bad','counter':2}])
+def test_transition_contract_unknown_claims_refused(value):
+    from scripts.guarded_election_services import transition_contract
+    with pytest.raises(ReviewRefused):transition_contract({'plan':{},'election_bundle':{},'transition_checkpoint':value})
+
+
+@pytest.mark.skipif(sys.platform!='linux' or not hasattr(os,'geteuid') or os.geteuid()!=0 or not os.environ.get('EVOTE_TRANSITION_NEW_SOURCE'),reason='Explicit isolated Linux worker fixture')
+@pytest.mark.parametrize('start,step,failed,prepared,expected',[
+ ('default',2,False,False,2),('default',4,False,False,0),
+ ('INITIAL',2,False,False,0),('OPEN',4,False,False,0),('COMPLETE',4,False,False,0),
+ ('INITIAL',1,False,False,2),('INITIAL',2,True,False,2),('INITIAL',2,False,True,2)])
+def test_real_checkpoint_worker_shutdown(start,step,failed,prepared,expected):
+    import socket,signal,json,base64
+    from uuid import uuid4
+    from scripts import guarded_election_services as services
+    from deployment.local_runtime_processes import observe
+    child=r'''
+import sys
+root,control,listener,step,failed,prepared=sys.argv[1:];sys.path.insert(0,root)
+from scripts import guarded_election_services as s
+from backend.admin import auth,router,service,store
+from backend.crypto import credential_protocol as cp
+from deployment import local_runtime_apps as apps,local_runtime_database as db
+from contextlib import contextmanager
+from fastapi import FastAPI
+@contextmanager
+def connect():yield None
+db.connection_factory=lambda *a,**k:connect
+store.VotingAdminStore=lambda *a:None
+store.RAPublisherStore=lambda *a:None
+auth.AdminAuthentication=lambda *a:None
+service.AdminService=lambda *a:None
+service.ManifestAuthority=lambda *a:None
+router.create_admin_app=lambda *a:FastAPI()
+apps.private_key=lambda *a:None
+apps.public_keyset=lambda *a:None
+cp.verify_manifest=lambda *a:(None,'0'*64)
+s.launch_configuration=lambda *a:'admin'
+s.validate_configuration=lambda *a:None
+original=s.InterruptedPublisher
+def publisher(*a,**k):
+    value=original(*a,**k);value.step=int(step);value.failed=failed=='1';value.prepared=prepared=='1';return value
+s.InterruptedPublisher=publisher
+sys.argv=['fixture','unused',root,'admin_transitions',control,listener]
+s.worker()
+'''
+    enc=lambda n:base64.urlsafe_b64encode(bytes(n)).decode().rstrip('=')
+    config={'election_bundle':{'manifest':{'election_id':str(uuid4())}},'plan':{'identifiers':{'admin':str(uuid4())}},'package':{'passwords':{'voting_admin_login':'synthetic','ra_election_publisher_login':'synthetic'},'verifiers':{'admin':{'username':'synthetic','salt':enc(16),'digest':enc(32)}},'public':{'manifest_signing':{'pin':enc(32)}}}}
+    if start!='default':config['transition_checkpoint']=dict(start=start,stop='OPEN' if start=='INITIAL' else 'COMPLETE',binding=services.transition_binding(config))
+    parent,channel=socket.socketpair();listener=socket.socket();listener.bind(('127.0.0.1',0));listener.listen()
+    process=subprocess.Popen([sys.executable,'-B','-c',child,str(ROOT),str(channel.fileno()),str(listener.fileno()),str(step),str(int(failed)),str(int(prepared))],user=61091,group=61091,extra_groups=[],pass_fds=(channel.fileno(),listener.fileno()),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'},cwd=ROOT)
+    pidfd=os.pidfd_open(process.pid);transcript=services.Transcript(process.stdout)
+    try:
+        process.stdin.write(json.dumps(config).encode()+b'\n');process.stdin.flush()
+        assert transcript.get(timeout=20)==b'READY\n'
+        ref=observe(str(uuid4()),'admin',process.pid)
+        if expected:
+            with pytest.raises(ReviewRefused) as error:services.shutdown(process,pidfd,ref,transcript)
+            assert error.value.teardown_operation=='process_exit'
+        else:services.shutdown(process,pidfd,ref,transcript)
+        assert process.returncode==expected
+    finally:
+        if process.poll() is None:signal.pidfd_send_signal(pidfd,signal.SIGTERM);process.wait(timeout=10)
+        transcript.reader.join(timeout=2);os.close(pidfd);process.stdin.close();process.stdout.close();parent.close();channel.close();listener.close()
+
+
+
+def test_real_publisher_sequence_continues_without_replay():
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from uuid import uuid4
+    import hashlib
+    from psycopg import pq,Transaction
+    from scripts.guarded_election_services import InterruptedPublisher
+    from backend.admin.store import AdminError
+    election,actor=uuid4(),uuid4();raw=b'synthetic';digest=hashlib.sha256(raw).digest();events=[]
+    class Connection:
+        closed=broken=False
+        info=SimpleNamespace(status=pq.ConnStatus.OK,transaction_status=pq.TransactionStatus.IDLE)
+        @contextmanager
+        def transaction(self,*,force_rollback):
+            assert force_rollback is True
+            tx=SimpleNamespace(connection=self,savepoint_name='',status=Transaction.Status.ACTIVE)
+            yield tx
+            tx.status=Transaction.Status.ROLLED_BACK_EXPLICITLY;events.append('rollback')
+        def execute(self,query,args):
+            assert args[0]==election and args[-1]==actor
+            reply=dict(config_hash=digest.hex())
+            if 'ra_admin.prepare(' in query:events.append('prepare')
+            else:
+                assert 'ra_admin.reconcile(' in query
+                events.append(('reconcile',args[2]));reply.update(enabled=not args[2],closed=args[2])
+            return SimpleNamespace(fetchone=lambda:(reply,))
+    @contextmanager
+    def connect():yield Connection()
+    for start,stop,closed in [('INITIAL','OPEN',False),('OPEN','COMPLETE',True)]:
+        pub=InterruptedPublisher(connect,election,digest,actor,checkpoint=(start,stop))
+        for attempt in range(2):
+            pub.prepare(election,raw,None,None,None,actor)
+            if attempt==0:
+                with pytest.raises(AdminError):pub.reconcile(election,digest,closed,actor)
+                with pytest.raises(ReviewRefused):pub.verify_checkpoint()
+            else:pub.reconcile(election,digest,closed,actor)
+        pub.verify_checkpoint()
+    assert events.count(('reconcile',False))==events.count(('reconcile',True))==2
+    assert events.count('rollback')==2
+    before=list(events)
+    for phase in ('CLOSED','TALLIED','PUBLISHED','FINAL'):
+        pub=InterruptedPublisher(connect,election,digest,actor,checkpoint=('COMPLETE','COMPLETE'))
+        pub.verify_checkpoint();pub.verify_complete()
+        with pytest.raises(ReviewRefused):pub.prepare(election,raw,None,None,None,actor)
+    assert events==before
+
+
+@pytest.fixture
+def actual_launch_lab(monkeypatch):
+    if sys.platform!='linux' or not hasattr(os,'geteuid') or os.geteuid()!=0 or not os.environ.get('EVOTE_TRANSITION_NEW_SOURCE'):
+        pytest.skip('Explicit isolated Linux actual-launch fixture')
+    import ast,json,socket,tempfile,base64
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from scripts import guarded_election_services as s
+    source=ast.parse(Path(__file__).read_text())
+    node=next(n for n in source.body if isinstance(n,ast.FunctionDef) and n.name=='test_real_checkpoint_worker_shutdown')
+    child=ast.literal_eval(next(n.value for n in node.body if isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='child' for t in n.targets)))
+    real_popen=s.subprocess.Popen
+    lab=SimpleNamespace(calls=[],failure=None,block=None,release=None)
+    def popen(command,**kwargs):
+        lab.calls.append('popen')
+        if lab.failure=='popen':raise OSError('SECRET_CANARY')
+        if lab.block is not None:
+            lab.block.set();assert lab.release.wait(10)
+        kwargs['cwd']=ROOT
+        # Only application/bootstrap dependencies are synthetic. Actual start,
+        # worker, Uvicorn, sockets, pidfd, Transcript and close are unchanged.
+        return real_popen([sys.executable,'-B','-c',child,str(ROOT),command[-2],command[-1],str(lab.step),'0','0'],**kwargs)
+    monkeypatch.setattr(s.subprocess,'Popen',popen)
+    monkeypatch.setattr(s,'authorize',lambda:None)
+    monkeypatch.setattr(s,'launch_configuration',lambda slot,config:'admin')
+    enc=lambda n:base64.urlsafe_b64encode(bytes(n)).decode().rstrip('=')
+    config={'service':'admin','election_bundle':{'manifest':{'election_id':str(uuid4())}},'plan':{'identifiers':{'admin':str(uuid4()),'profile':str(uuid4())}},'package':{'passwords':{'voting_admin_login':'synthetic','ra_election_publisher_login':'synthetic'},'verifiers':{'admin':{'username':'synthetic','salt':enc(16),'digest':enc(32)}},'public':{'manifest_signing':{'pin':enc(32)}}}}
+    config['transition_checkpoint']=dict(start='INITIAL',stop='OPEN',binding=s.transition_binding(config))
+    apps=[]
+    def controller(receipt=None):
+        app=object.__new__(s.Applications)
+        app.plan=config['plan'];app.closed=False;app.close_failure=None;app.children={};app.responses={};app.ready_slots=set();app.launches={};app.listen_ports={};app.transition_receipt=None;app.continuation=receipt
+        app.closure=SimpleNamespace(verify=lambda:None,root=ROOT.parent)
+        app.containers=SimpleNamespace(verify=lambda kind:None)
+        app.accounts={'admin':(61091,61091)};app.registry=tempfile.TemporaryFile(mode='w+')
+        apps.append(app);return app
+    def initial():
+        app=controller();lab.step=2;app.start('admin_transitions',config);app.close()
+        assert app.transition_receipt is not None
+        return app.transition_receipt
+    lab.controller=controller;lab.initial=initial;lab.config=config;lab.services=s
+    try:yield lab
+    finally:
+        lab.block=None
+        if lab.release is not None:lab.release.set()
+        for app in reversed(apps):app.close()
+
+
+def test_actual_start_single_use_and_fresh_receipt(actual_launch_lab):
+    lab=actual_launch_lab;s=lab.services;receipt=lab.initial()
+    resumed=s.transition_resume({'admin_transitions':lab.config},receipt,'OPEN')['admin_transitions']
+    s.transition_start(resumed,receipt);s.transition_start(resumed,receipt)
+    app=lab.controller(receipt);lab.step=4;app.start('admin_transitions',resumed)
+    count=len(lab.calls)
+    with pytest.raises(ReviewRefused):lab.controller(receipt).start('admin_transitions',resumed)
+    assert len(lab.calls)==count
+    app.close();fresh=app.transition_receipt;assert fresh is not None and fresh is not receipt
+    with pytest.raises(ReviewRefused):s.transition_start(resumed,receipt)
+    completed=s.transition_resume({'admin_transitions':resumed},fresh,'CLOSED')['admin_transitions']
+    next_app=lab.controller(fresh);next_app.start('admin_transitions',completed);next_app.close()
+
+
+@pytest.mark.parametrize('failure',['popen','readiness'])
+def test_actual_start_failure_retires_receipt(actual_launch_lab,monkeypatch,failure):
+    lab=actual_launch_lab;s=lab.services;receipt=lab.initial()
+    resumed=s.transition_resume({'admin_transitions':lab.config},receipt,'OPEN')['admin_transitions']
+    app=lab.controller(receipt);lab.step=4
+    primary=TimeoutError('SECRET_CANARY') if failure=='readiness' else None
+    if failure=='popen':lab.failure='popen'
+    else:
+        original=s.Transcript.get;first=[True]
+        def get(self,**kwargs):
+            if first[0]:
+                first[0]=False;original(self,**kwargs);raise primary
+            return original(self,**kwargs)
+        monkeypatch.setattr(s.Transcript,'get',get)
+    with pytest.raises((OSError,TimeoutError)) as caught:app.start('admin_transitions',resumed)
+    if primary is not None:assert caught.value is primary
+    count=len(lab.calls)
+    with pytest.raises(ReviewRefused):lab.controller(receipt).start('admin_transitions',resumed)
+    assert len(lab.calls)==count
+    lab.failure=None;app.close();assert app.transition_receipt is None
+
+
+def test_actual_start_overlapping_receipt_use(actual_launch_lab):
+    import threading
+    lab=actual_launch_lab;s=lab.services;receipt=lab.initial()
+    resumed=s.transition_resume({'admin_transitions':lab.config},receipt,'OPEN')['admin_transitions']
+    lab.step=4;lab.block=threading.Event();lab.release=threading.Event();app=lab.controller(receipt);errors=[]
+    def launch():
+        try:app.start('admin_transitions',resumed)
+        except BaseException as error:errors.append(error)
+    thread=threading.Thread(target=launch);thread.start()
+    try:
+        assert lab.block.wait(10);count=len(lab.calls)
+        with pytest.raises(ReviewRefused):lab.controller(receipt).start('admin_transitions',resumed)
+        assert len(lab.calls)==count
+    finally:lab.release.set();thread.join(30);lab.block=None
+    assert not thread.is_alive() and not errors
+    app.close()
+
+
+@pytest.mark.parametrize('mismatch',['plan','bundle','checkpoint','initial_claim'])
+def test_actual_start_invalid_receipt_admission(actual_launch_lab,mismatch):
+    from copy import deepcopy
+    lab=actual_launch_lab;s=lab.services;receipt=lab.initial()
+    resumed=s.transition_resume({'admin_transitions':lab.config},receipt,'OPEN')['admin_transitions']
+    invalid=deepcopy(resumed)
+    if mismatch=='plan':invalid['plan']['identifiers']['profile']='different'
+    elif mismatch=='bundle':invalid['election_bundle']['manifest']['election_id']='different'
+    elif mismatch=='checkpoint':invalid['transition_checkpoint']['start']='COMPLETE'
+    else:invalid=deepcopy(lab.config)
+    if mismatch in {'plan','bundle'}:invalid['transition_checkpoint']['binding']=s.transition_binding(invalid)
+    count=len(lab.calls)
+    with pytest.raises(ReviewRefused):lab.controller(receipt).start('admin_transitions',invalid)
+    assert len(lab.calls)==count
+    s.transition_start(resumed,receipt)  # Invalid admission did not spend it.
