@@ -48,12 +48,17 @@ def alias_baseline(path):
     return raw
 
 
-def stage_alias_baseline(closure):
+def alias_baseline_blob():
     command=['git','-c','safe.directory='+str(ROOT)]
     blob=subprocess.run(command+['rev-parse',ALIAS_BASELINE_COMMIT+':'+ALIAS_BASELINE_SOURCE],cwd=ROOT,capture_output=True,check=True).stdout.decode().strip()
     require(blob==ALIAS_BASELINE_BLOB,'SOURCE')
     raw=subprocess.run(command+['cat-file','blob',blob],cwd=ROOT,capture_output=True,check=True).stdout
     require(len(raw)<=131072 and hashlib.sha256(raw).hexdigest()==ALIAS_BASELINE_SHA256,'SOURCE')
+    return raw
+
+
+def stage_alias_baseline(closure):
+    raw=alias_baseline_blob()
     with tempfile.TemporaryDirectory(prefix='alias-baseline-',dir=closure.parent.path) as directory:
         path=Path(directory)/'baseline.py'
         with path.open('xb') as stream:stream.write(raw)

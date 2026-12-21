@@ -1214,7 +1214,11 @@ def test_actual_admin_refresh_and_logout_wiring(mode,monkeypatch,capsys):
     from scripts.real_voting_e2e import http_service
     if mode=='baseline':
         path=os.environ.get('EVOTE_ALIAS_BASELINE_FILE')
-        source=__import__('scripts.guarded_release_integration',fromlist=['alias_baseline']).alias_baseline(Path(path)).decode() if path else subprocess.check_output(['git','show','18be6a2d5b7edc3cdf8b609f396eebeaddc109ed:scripts/guarded_full_election_e2e.py'],cwd=ROOT).decode()
+        if path and os.geteuid()!=0 and os.environ.get('EVOTE_TEST_OWNED_ALIAS_BASELINE_FILE')==path:
+            # Scoped only to the unprivileged synthetic closure subprocess.
+            source=_test_owned_alias_bytes(Path(path)).decode()
+        else:
+            source=__import__('scripts.guarded_release_integration',fromlist=['alias_baseline']).alias_baseline(Path(path)).decode() if path else __import__('scripts.guarded_release_integration',fromlist=['alias_baseline_blob']).alias_baseline_blob().decode()
     else:source=(ROOT/'scripts/guarded_full_election_e2e.py').read_text()
     tree=ast.parse(source);election=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=='election')
     retain=next(n for n in ast.walk(election) if isinstance(n,ast.FunctionDef) and n.name=='retain')
@@ -1288,7 +1292,26 @@ def test_linux_tests_supplies_verified_alias_asset(tmp_path,monkeypatch):
     from types import SimpleNamespace
     from scripts import guarded_release_integration as release
     from scripts import guarded_election_services as services
-    source=Path(os.environ['EVOTE_ALIAS_BASELINE_FILE'])
+    supplied=os.environ.get('EVOTE_ALIAS_BASELINE_FILE')
+    if supplied:
+        raw=release.alias_baseline(Path(supplied))
+    else:
+        raw=release.alias_baseline_blob()
+    source=tmp_path/'verified-baseline.py';source.write_bytes(raw);source.chmod(0o444)
+    if os.geteuid()!=0:
+        # Only this synthetic, current-user-owned closure is substituted.
+        # Production and supplied registered assets retain root verification.
+        def fixture_verify(path):
+            assert path.is_relative_to(tmp_path)
+            return _test_owned_alias_bytes(path)
+        monkeypatch.setattr(release,'alias_baseline',fixture_verify)
+        import stat
+        def fixture_identity(path):
+            assert path.is_relative_to(tmp_path)
+            info=path.lstat();assert info.st_uid==os.geteuid()
+            assert stat.S_ISDIR(info.st_mode) or (stat.S_ISREG(info.st_mode) and info.st_nlink==1)
+            return info.st_dev,info.st_ino,stat.S_IFMT(info.st_mode)
+        monkeypatch.setattr(services,'identity',fixture_identity)
     closure_root=tmp_path/'code';closure_root.mkdir()
     shutil.copytree(ROOT,closure_root/'source',ignore=shutil.ignore_patterns('__pycache__','.pytest_cache','.git'))
     closure=SimpleNamespace(root=closure_root,verify=lambda:release.alias_baseline(closure_root/'alias-baseline.py'),closed=False)
@@ -1311,8 +1334,44 @@ def test_linux_tests_supplies_verified_alias_asset(tmp_path,monkeypatch):
             observed.append(True)
             # Focus only the mandatory baseline regression through the real
             # linux_tests environment/cwd/XML path; dependencies use test Python.
+            if os.geteuid()!=0:
+                kw['env']['EVOTE_TEST_OWNED_ALIAS_BASELINE_FILE']=str(public/'alias-baseline.py')
             command=[sys.executable,'-B','-m','pytest','-p','no:cacheprovider','tests/test_release_compatibility.py','-k','actual_admin_refresh_and_logout_wiring and baseline','-q',command[-1]]
         return run(command,*a,**kw)
     monkeypatch.setattr(release.subprocess,'run',execute)
     release.linux_tests(Path('/unused-node'),Path('/unused-signer'))
     assert observed==[True] and closure.closed
+
+
+def _test_owned_alias_bytes(path):
+    from scripts import guarded_release_integration as release
+    from scripts.guarded_election_services import read_source
+    import hashlib,stat
+    info=path.lstat()
+    assert info.st_uid==os.geteuid() and stat.S_IMODE(info.st_mode)==0o444
+    raw=read_source(path,limit=131072)
+    assert hashlib.sha256(raw).hexdigest()==release.ALIAS_BASELINE_SHA256
+    return raw
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Linux registered asset contract')
+def test_bad_supplied_alias_never_falls_back(tmp_path,monkeypatch):
+    from scripts import guarded_release_integration as release
+    path=tmp_path/'bad';path.write_bytes(b'bad');path.chmod(0o444)
+    monkeypatch.setenv('EVOTE_ALIAS_BASELINE_FILE',str(path))
+    monkeypatch.setattr(release,'alias_baseline_blob',lambda:pytest.fail('Git fallback attempted'))
+    with pytest.raises(ReviewRefused):test_linux_tests_supplies_verified_alias_asset(tmp_path,monkeypatch)
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Linux raw baseline extraction')
+@pytest.mark.parametrize('mode',['missing','blob','content'])
+def test_alias_pinned_object_refused(monkeypatch,mode):
+    from types import SimpleNamespace
+    from scripts import guarded_release_integration as release
+    if mode=='missing':
+        def failed(*a,**k):raise subprocess.CalledProcessError(128,['git'])
+        monkeypatch.setattr(release.subprocess,'run',failed)
+    else:
+        outputs=iter([b'0'*40] if mode=='blob' else [release.ALIAS_BASELINE_BLOB.encode(),b'bad'])
+        monkeypatch.setattr(release.subprocess,'run',lambda *a,**k:SimpleNamespace(stdout=next(outputs)))
+    with pytest.raises(subprocess.CalledProcessError if mode=='missing' else ReviewRefused):release.alias_baseline_blob()
