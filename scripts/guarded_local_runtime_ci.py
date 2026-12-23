@@ -93,6 +93,78 @@ def raw_connect(plan,kind,login,password,*,transport,maintenance=False):
     except BaseException: conn.close(); raise
 
 
+
+class RetainedLifecycleBootstrap:
+    """Root/controller-memory capability, not an application credential API.
+
+    Authenticate the actual creation secrets before handing out the capability.
+    Only an explicitly confirmed lifecycle preparation can obtain an encrypted
+    vault; plaintext bootstrap credentials are never returned by this API.
+    """
+    def __init__(self,plan,transport,passwords):
+        import json,threading
+        from deployment.local_demo_policy import canonical
+        ci.require_ci();require(os.geteuid()==0,'OWNERSHIP')
+        require(set(passwords)=={'ra','voting'} and all(isinstance(v,SecretStr)
+            and len(v.get_secret_value())>=48 for v in passwords.values()),'CONFIG')
+        self._owner=os.getpid();self._lock=threading.Lock();self._closed=False
+        self._transport=transport;self._ids=dict(transport.ids)
+        require(set(self._ids)=={'ra','voting'},'IDENTITY')
+        self._plan=canonical({k:v for k,v in plan.items() if k!='source_digest'})
+        require(dict(transport.source.ids)==self._ids and
+            canonical({k:v for k,v in transport.source.plan.items() if k!='source_digest'})==self._plan,'IDENTITY')
+        self._passwords=dict(passwords)
+        self._pins={k:hashlib.sha256(v.get_secret_value().encode()).digest() for k,v in passwords.items()}
+        for kind in ('ra','voting'):
+            with raw_connect(plan,kind,'postgres',passwords[kind],transport=transport,maintenance=True):pass
+        require(dict(transport.ids)==self._ids,'IDENTITY')
+
+    def __repr__(self):return '<RetainedLifecycleBootstrap>'
+    def __reduce_ex__(self,_protocol):
+        from deployment.local_demo_policy import ReviewRefused
+        raise ReviewRefused('ROLE')
+
+    def sealed_custody(self,plan,container_ids,payload,password,*,action,confirmation):
+        from deployment.local_demo_policy import canonical
+        from deployment.local_runtime_custody import seal
+        import json
+        ci.require_ci();require(os.geteuid()==0 and os.getpid()==self._owner,'OWNERSHIP')
+        require(action in {'start-containers','stop-containers'} and confirmation==
+            action.split('-')[0].upper()+' OWNED DEMO CONTAINERS '+fingerprint(plan),'APPROVAL_REQUIRED')
+        with self._lock:
+            require(not self._closed and canonical({k:v for k,v in plan.items() if k!='source_digest'})==self._plan
+                and dict(container_ids)==self._ids==dict(self._transport.ids)==dict(self._transport.source.ids)
+                and canonical({k:v for k,v in self._transport.source.plan.items() if k!='source_digest'})==self._plan,'IDENTITY')
+            for kind in ('ra','voting'):
+                require(hashlib.sha256(self._passwords[kind].get_secret_value().encode()).digest()==self._pins[kind],'IDENTITY')
+                self._transport.source.verify_container(kind,running=action=='stop-containers')
+            private=json.loads(canonical(payload))
+            require(type(private.get('setup')) is dict and not
+                {'ra_bootstrap','voting_bootstrap'}&set(private['setup']),'CONFIG')
+            try:
+                for kind in ('ra','voting'):private['setup'][kind+'_bootstrap']=self._passwords[kind].get_secret_value()
+                return seal(plan,private,password)
+            finally:private.clear()
+
+    def verify_started(self,plan,container_ids,*,confirmation):
+        from deployment.local_demo_policy import canonical
+        ci.require_ci();require(os.geteuid()==0 and os.getpid()==self._owner,'OWNERSHIP')
+        require(confirmation=='START OWNED DEMO CONTAINERS '+fingerprint(plan),'APPROVAL_REQUIRED')
+        with self._lock:
+            require(not self._closed and canonical({k:v for k,v in plan.items() if k!='source_digest'})==self._plan
+                and dict(container_ids)==self._ids==dict(self._transport.ids)==dict(self._transport.source.ids)
+                and canonical({k:v for k,v in self._transport.source.plan.items() if k!='source_digest'})==self._plan,'IDENTITY')
+            for kind in ('ra','voting'):
+                require(hashlib.sha256(self._passwords[kind].get_secret_value().encode()).digest()==self._pins[kind],'IDENTITY')
+                self._transport.verify(kind)
+                with raw_connect(plan,kind,'postgres',self._passwords[kind],transport=self._transport,maintenance=True):pass
+
+    def close(self):
+        require(os.getpid()==self._owner and os.geteuid()==0,'OWNERSHIP')
+        with self._lock:
+            self._passwords.clear();self._pins.clear();self._closed=True
+
+
 def verify_connection_denial(plan, kind, reason, error):
     """Pinned psycopg/libpq handshake contract; never log the private message.
 
@@ -152,7 +224,7 @@ def run(node, signer, state, *, election_journey=None):
     ci.require_ci(); ci.verify_dependencies()
     require(node.is_absolute() and signer.is_absolute() and node.is_file() and signer.is_file(), 'SOURCE')
     plan = new_plan(); approval = HostedApproval(plan)
-    ids,volumes = {},[]; network_created = False; transport = relay_directory = None
+    ids,volumes = {},[]; network_created = False; transport = relay_directory = None; lifecycle_bootstrap = None
     passwords = {r:SecretStr(secrets.token_urlsafe(48)) for r in ROLE_DATABASE}
     passwords.update({r:SecretStr(secrets.token_urlsafe(48)) for r in ('ra_migrator_login','voting_migrator_login','ra_service_login')})
     boot = {kind:SecretStr(secrets.token_urlsafe(48)) for kind in ('ra','voting')}
@@ -255,8 +327,9 @@ def run(node, signer, state, *, election_journey=None):
         if election_journey is not None:
             # Hosted composition only. All resources, SQL identities and runtime
             # capabilities above are checked before handing out private factories.
+            lifecycle_bootstrap=RetainedLifecycleBootstrap(plan,transport,boot)
             election_journey(plan=plan, approval=approval, passwords=passwords,
-                setup=setup, factories=factories, transport=transport)
+                setup=setup, factories=factories, transport=transport,lifecycle_bootstrap=lifecycle_bootstrap)
             return
         credentials = {name:SecretStr(secrets.token_urlsafe(32)) for name in ('admin','tally','voter_a','voter_b')}
         payload = _materials(credentials)
@@ -403,6 +476,15 @@ def run(node, signer, state, *, election_journey=None):
     finally:
         # A hosted application composition may refuse to stop an unidentified
         # child. Never tear its databases/leases down underneath that child.
+        if lifecycle_bootstrap is not None:
+            primary=sys.exc_info()[1]
+            try:lifecycle_bootstrap.close()
+            except BaseException as cleanup:
+                if primary is None:
+                    cleanup.preserve_resources=True
+                    raise
+                primary.cleanup_failures=(*getattr(primary,'cleanup_failures',()),cleanup)
+                primary.preserve_resources=True
         if getattr(sys.exc_info()[1], 'preserve_resources', False):
             raise sys.exc_info()[1]
         failed_stage = state[0] if sys.exc_info()[0] is not None else None

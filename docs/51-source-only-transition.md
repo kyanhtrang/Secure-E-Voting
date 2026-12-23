@@ -308,3 +308,33 @@ is described in document52; ordinary stale paths still fail closed. Its local
 validation does not authorize VMware use or manual edits to hashed artifacts.
 Missing/corrupt selector recovery also requires operator review, never automatic
 generation selection. GO for independent review; NO-GO for guest activation now.
+
+## Identity-compatible historical baseline
+
+The bounded identity extension does not alter `source_only`, `contract_only` or
+`boot_only`. Source preparation remains based on the current effective contract.
+
+An identity generation uses schema2 and an identity proof; legacy descriptors
+remain byte-exact and readable. Its source parent is null, boot derivation is
+null, and its proof points to the exact historical origin and durable transaction.
+The original plan/runtime, current plan bytes and original ciphertext are copied
+exactly. The effective contract changes only Voting UID and derived custody path.
+
+The supported chain is historical clean source -> stale enrollment/BOOT ->
+identity-compatible historical generation -> source prepare/activate -> later
+BOOT -> compatible historical software rollback. The source candidate's parent
+is the identity-compatible generation. Original UID generations remain forensic
+artifacts, not selectable rollback targets after completion. No SQL, account,
+ballot, evidence or custody-material rollback is performed. Historical software
+rollback can restore the known frontend startup failure.
+
+After a durable barrier, all ordinary managed operations refuse until completion.
+Use `transition identity-recover --transaction EXACT_ID` only with the same boot
+and an independently verified exact state. If NSS is unchanged, explicitly
+authorize IDENTITY_RESUME and retain the locks for the operator step. If NSS is
+the exact authorized result, review IDENTITY_COMMIT. Neither path changes NSS.
+Malformed records, partial generation files, unrelated filesystem/NSS changes,
+an unexpected selector or a changed boot require independent recovery review.
+Never delete a barrier, force-select, automatically reverse the UID or repair
+partial artifacts. A committed selector with missing audit can be reconciled only
+for the exact reserved generation; no custody rewrap or second UID mutation.

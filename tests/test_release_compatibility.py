@@ -14,7 +14,7 @@ from deployment.local_demo_policy import ReviewRefused,ROOT
 ADDITIONAL={'.github/workflows/guarded-full-election-e2e.yml',
     'scripts/guarded_full_election_e2e.py','scripts/guarded_election_services.py',
     'scripts/guarded_release_integration.py','tests/test_release_compatibility.py',
-    '.github/workflows/guarded-local-runtime.yml'}
+    '.github/workflows/guarded-local-runtime.yml','scripts/guarded_local_runtime_ci.py'}
 REVIEWED=t.SOURCE_CHANGES-ADDITIONAL
 
 
@@ -40,7 +40,7 @@ def manifests():
 
 
 def test_actual_historical_to_reviewed_and_final_inventory(manifests):
-    assert len(REVIEWED)==13 and len(ADDITIONAL)==6
+    assert len(REVIEWED)==13 and len(ADDITIONAL)==7
     old,reviewed,final=manifests
     t.release_changes(old,reviewed); t.release_changes(old,final)
     assert all(not any(character in path for character in '*?\\') and '..' not in Path(path).parts for path in t.SOURCE_CHANGES)
@@ -65,10 +65,11 @@ def test_unapproved_and_noncanonical_changes_rejected(manifests,name):
 
 @pytest.mark.skipif(sys.platform!='linux' or not hasattr(os,'geteuid') or os.geteuid()!=0
     or not os.environ.get('EVOTE_TRANSITION_NEW_SOURCE'),reason='Explicit clean Linux export required')
-def test_permitted_path_does_not_approve_unreviewed_content():
+@pytest.mark.parametrize('name',['scripts/guarded_release_integration.py','scripts/guarded_local_runtime_ci.py'])
+def test_permitted_path_does_not_approve_unreviewed_content(name):
     root=Path(os.environ['EVOTE_TRANSITION_NEW_SOURCE'])
     release=t.identity(root,'a'*40)
-    forged=deepcopy(release); forged['files']['scripts/guarded_release_integration.py']='0'*64
+    forged=deepcopy(release); forged['files'][name]='0'*64
     # Reject before any selected-release code runs, despite allowed path.
     with pytest.raises(ReviewRefused): t.probe(forged,Path(sys.executable),'build',identifiers={})
 
@@ -78,8 +79,9 @@ def test_previous_18_and_checkout_contract(manifests):
     previous=deepcopy(final)
     name='.github/workflows/guarded-local-runtime.yml'
     previous['files'][name]=old['files'][name]
+    previous['files']['scripts/guarded_local_runtime_ci.py']=old['files']['scripts/guarded_local_runtime_ci.py']
     t.release_changes(old,previous)
-    assert len(t.SOURCE_CHANGES)==19
+    assert len(t.SOURCE_CHANGES)==20
     import yaml
     workflow=yaml.safe_load((ROOT/name).read_text())
     checkout=workflow['jobs']['guarded-local-runtime']['steps'][0]
@@ -559,7 +561,7 @@ def test_actual_enrollment_description_order(failure,tmp_path,capsys,monkeypatch
     parent=next(n for n in ast.walk(source) if isinstance(n,ast.FunctionDef) and n.name=='__call__')
     confirmation=next(n for n in ast.walk(parent) if isinstance(n,ast.Assign) and any(isinstance(v,ast.Name) and v.id=='confirmation' for v in n.targets))
     call=next(n for n in ast.walk(parent) if isinstance(n,ast.With) and any(isinstance(i.context_expr,ast.Call) and any(isinstance(a,ast.Constant) and a.value=='enrollment' for a in i.context_expr.args) for i in n.items))
-    manager=object.__new__(t.Generations);manager.root=tmp_path;(tmp_path/'nonempty').write_text('synthetic')
+    manager=object.__new__(t.Generations);manager.root=tmp_path;manager.registry=tmp_path/'registry';(tmp_path/'nonempty').write_text('synthetic')
     manager.describe=Mock(return_value={})
     if failure=='description':manager.describe.side_effect=ReviewRefused('SOURCE')
     canonical_fn=__import__('deployment.local_demo_policy',fromlist=['canonical']).canonical
@@ -1375,3 +1377,417 @@ def test_alias_pinned_object_refused(monkeypatch,mode):
         outputs=iter([b'0'*40] if mode=='blob' else [release.ALIAS_BASELINE_BLOB.encode(),b'bad'])
         monkeypatch.setattr(release.subprocess,'run',lambda *a,**k:SimpleNamespace(stdout=next(outputs)))
     with pytest.raises(subprocess.CalledProcessError if mode=='missing' else ReviewRefused):release.alias_baseline_blob()
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Linux hosted PostgreSQL fixture wiring')
+@pytest.mark.parametrize('failure',['none','empty','sql_changed','resources_changed'])
+def test_prepared_identity_postgres_continuity_boundary(tmp_path,monkeypatch,failure):
+    # Unit wiring only. This is NOT execution against PostgreSQL.
+    from types import SimpleNamespace as NS
+    from contextlib import contextmanager
+    import pwd,grp
+    from scripts import guarded_release_integration as r
+    monkeypatch.setattr(r.gate,'authorize',lambda:None)
+    state={'uid':30001,'after':False};calls=[];volume=tmp_path/'volume';volume.mkdir()
+    evidence=tmp_path/'evidence';evidence.mkdir();mirror=tmp_path/'mirror';mirror.mkdir()
+    class Connection:
+        def rollback(self):pass
+        def execute(self,query,args=None):calls.append(query);self.query=query;return self
+        def fetchone(self):return ('OPEN',) if 'status::text' in self.query else (0 if failure=='empty' else 2,)
+    @contextmanager
+    def connect():yield Connection()
+    monkeypatch.setattr(r,'snapshot',lambda setup,kind:b'changed' if state['after'] and failure=='sql_changed' else kind.encode())
+    monkeypatch.setattr(pwd,'getpwnam',lambda name:NS(pw_name=name,pw_uid=state['uid'],pw_gid=988,pw_dir='/nonexistent',pw_shell='/usr/sbin/nologin'))
+    monkeypatch.setattr(grp,'getgrall',lambda:[])
+    source=NS(verify_container=lambda kind:None,inspect=lambda *a:{'Mountpoint':str(volume),'Name':'owned'})
+    def endpoint(kind):return NS(container_id='changed' if failure=='resources_changed' and state['after'] else kind,network_id='same')
+    transport=NS(source=source,_collect=endpoint)
+    plan={'identifiers':{'profile':'fixture'},'databases':{k:{'volume':k} for k in ('ra','voting')}}
+    context=dict(plan=plan,setup=lambda kind:connect,transport=transport,evidence=evidence,mirror=mirror,
+        apps=NS(launches={'admin_transitions':{'election_bundle':{'manifest':{'election_id':'fixture'}}}}))
+    manager=NS(verify=lambda *a:({'identity':'unit'},plan,{'accounts':{'voting':[30050,988]}}),identity_origin=lambda n:'unit',active=lambda:('unit',{}))
+    def operation():state.update(uid=30050,after=True);return manager,'unit','python'
+    if failure=='none':assert r.identity_postgres_continuity('OPEN',context,operation)=={'identity':'unit'}
+    else:
+        with pytest.raises(ReviewRefused):r.identity_postgres_continuity('OPEN',context,operation)
+    assert 'SET TRANSACTION READ ONLY' in calls
+    if failure=='empty':assert not state['after']
+
+
+def test_exact_twentieth_controller_path_and_previous_nineteen(manifests,monkeypatch):
+    old,_,final=manifests;name='scripts/guarded_local_runtime_ci.py'
+    previous=deepcopy(final);previous['files'][name]=old['files'][name]
+    require_set=t.SOURCE_CHANGES-{name}
+    with monkeypatch.context() as scope:
+        scope.setattr(t,'SOURCE_CHANGES',require_set)
+        t.release_changes(old,previous)
+        with pytest.raises(ReviewRefused):t.release_changes(old,final)
+    t.release_changes(old,final)
+    assert len(t.SOURCE_CHANGES)==20
+    extra=deepcopy(final);extra['files']['scripts/unrelated_native_fixture.py']='0'*64
+    with pytest.raises(ReviewRefused):t.release_changes(old,extra)
+
+
+@pytest.fixture
+def lifecycle_capability(monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace as NS
+    from pydantic import SecretStr
+    from scripts import guarded_local_runtime_ci as c
+    from deployment.local_demo_policy import new_plan
+    monkeypatch.setattr(c.ci,'require_ci',lambda:None)
+    monkeypatch.setattr(c.os,'geteuid',lambda:0)
+    plan=new_plan();ids={'ra':'a'*64,'voting':'b'*64};calls=[]
+    passwords={'ra':SecretStr('r'*48),'voting':SecretStr('v'*48)}
+    @contextmanager
+    def authenticate(p,kind,login,password,**kw):
+        assert kind in ids and login=='postgres' and kw['maintenance'] is True
+        if password.get_secret_value()!=passwords[kind].get_secret_value():raise ReviewRefused('IDENTITY')
+        calls.append(('authenticated',kind));yield object()
+    source=NS(plan=plan,ids=ids,verify_container=lambda kind,**kw:calls.append(('container',kind,kw['running'])))
+    transport=NS(ids=ids,source=source,verify=lambda kind:None)
+    monkeypatch.setattr(c,'raw_connect',authenticate)
+    cap=c.RetainedLifecycleBootstrap(plan,transport,passwords)
+    return NS(c=c,cap=cap,plan=plan,ids=ids,passwords=passwords,calls=calls,transport=transport)
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Trusted Linux lifecycle capability fixture')
+@pytest.mark.parametrize('failure',['none','profile','resource','substitution','closed','action','confirmation','fork_owner','provided_bootstrap'])
+def test_retained_bootstrap_capability_binding(lifecycle_capability,monkeypatch,failure):
+    from pydantic import SecretStr
+    from deployment.local_demo_policy import fingerprint
+    from deployment.local_runtime_custody import unseal
+    f=lifecycle_capability;plan=deepcopy(f.plan);ids=dict(f.ids)
+    if failure=='profile':plan['identifiers']['profile']='00000000-0000-0000-0000-000000000001'
+    elif failure=='resource':ids['ra']='c'*64
+    elif failure=='substitution':f.cap._passwords['ra']=SecretStr('s'*48)
+    elif failure=='closed':f.cap.close()
+    elif failure=='fork_owner':f.cap._owner=-1
+    action='create-containers' if failure=='action' else 'start-containers'
+    confirmation='bad' if failure=='confirmation' else 'START OWNED DEMO CONTAINERS '+fingerprint(plan)
+    password=SecretStr('fixture-encryption-passphrase')
+    payload={'setup':{'other':'preserved'},'canary':'not-printed'}
+    if failure=='provided_bootstrap':payload['setup']['ra_bootstrap']='substituted'
+    def invoke():return f.cap.sealed_custody(plan,ids,payload,password,action=action,confirmation=confirmation)
+    if failure=='none':
+        cipher=invoke();decoded=unseal(plan,cipher,password)
+        assert decoded['setup']=={'other':'preserved','ra_bootstrap':'r'*48,'voting_bootstrap':'v'*48}
+        assert payload=={'setup':{'other':'preserved'},'canary':'not-printed'}
+        assert f.calls[:2]==[('authenticated','ra'),('authenticated','voting')]
+        assert f.calls[2:]==[('container','ra',False),('container','voting',False)]
+        assert repr(f.cap)=='<RetainedLifecycleBootstrap>'
+    else:
+        with pytest.raises(ReviewRefused):invoke()
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Trusted Linux lifecycle capability fixture')
+def test_retained_bootstrap_wrong_kind_and_no_serialization(lifecycle_capability):
+    import pickle
+    from pydantic import SecretStr
+    f=lifecycle_capability
+    with pytest.raises(ReviewRefused):
+        f.c.RetainedLifecycleBootstrap(f.plan,f.transport,{'ra':f.passwords['voting'],'voting':f.passwords['ra']})
+    with pytest.raises(ReviewRefused):pickle.dumps(f.cap)
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Actual hosted dispatch wiring')
+def test_native_finish_is_mandatory_and_failure_propagates(monkeypatch):
+    from scripts import guarded_release_integration as r
+    from unittest.mock import Mock
+    continuity=r.Continuity();context=object()
+    run=Mock(return_value=object())
+    factory=Mock(return_value=type('Fixture',(),{'run':staticmethod(run)})())
+    monkeypatch.setattr(r,'NativeIdentityFixture',factory)
+    with pytest.raises(ReviewRefused):continuity.finish(context=context)
+    continuity.phases=['OPEN','CLOSED','TALLIED','PUBLISHED']
+    run.side_effect=ReviewRefused('IDENTITY')
+    with pytest.raises(ReviewRefused):continuity.finish(context=context)
+    assert not continuity.native_complete
+    run.side_effect=None;continuity.finish(context=context);assert continuity.native_complete
+    with pytest.raises(ReviewRefused):continuity.finish(context=context)
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Actual final election dispatch subtree')
+def test_actual_final_acl_precedes_native_finish(tmp_path):
+    import ast
+    source=ast.parse((ROOT/'scripts/guarded_full_election_e2e.py').read_text())
+    election=next(n for n in source.body if isinstance(n,ast.FunctionDef) and n.name=='election')
+    calls=[n for n in ast.walk(election) if isinstance(n,ast.Call)]
+    acl=next(n for n in calls if isinstance(n.func,ast.Name) and n.func.id=='checkpoint'
+        and any(isinstance(a,ast.Constant) and a.value=='acl' for a in n.args))
+    finish=next(n for n in calls if isinstance(n.func,ast.Attribute) and n.func.attr=='finish' and isinstance(n.func.value,ast.Name) and n.func.value.id=='maintenance')
+    assert finish.lineno>acl.lineno
+    expected={'plan','payload','custody_setup','apps','closure','directory','setup','factories',
+        'transport','evidence','mirror','passwords','lifecycle_bootstrap'}
+    assert {k.arg for k in finish.keywords}==expected
+    # Execute the ACTUAL dispatch block, not a separately reconstructed call.
+    block=next(n for n in ast.walk(election) if isinstance(n,ast.If) and
+        any(isinstance(k,ast.Call) and isinstance(k.func,ast.Attribute) and k.func.attr=='finish' and isinstance(k.func.value,ast.Name) and k.func.value.id=='maintenance' for k in ast.walk(n)))
+    from unittest.mock import Mock
+    maintenance=Mock();scope={k:object() for k in expected}
+    scope.update(maintenance=maintenance,context={'passwords':object(),'lifecycle_bootstrap':object()})
+    exec(compile(ast.fix_missing_locations(ast.Module(body=[block],type_ignores=[])),'actual-native-dispatch','exec'),scope)
+    maintenance.finish.assert_called_once()
+    maintenance.finish.side_effect=ReviewRefused('IDENTITY')
+    with pytest.raises(ReviewRefused):exec(compile(ast.fix_missing_locations(ast.Module(body=[block],type_ignores=[])),'actual-native-dispatch','exec'),scope)
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Native continuity oracle wiring')
+@pytest.mark.parametrize('failure',['none','sql','resource','evidence'])
+def test_native_each_phase_compares_retained_state(monkeypatch,failure):
+    from scripts import guarded_release_integration as r
+    from types import SimpleNamespace as NS
+    f=object.__new__(r.NativeIdentityFixture)
+    from contextlib import contextmanager
+    @contextmanager
+    def connect():
+        yield NS(rollback=lambda:None,execute=lambda *a:None)
+    f.c={'setup':lambda kind:connect,'plan':{'fixture':'plan'},'passwords':{}};f.python=object();f.before={'ra':b'ra','voting':b'voting'}
+    f.cap=NS(verify_started=lambda *a,**k:None);f.transport=NS(ids={},verify=lambda kind:None)
+    monkeypatch.setattr(r,'SERVICES',{})
+    f.resources={'owned':'same'};f.files={'evidence':'same'}
+    f.resource_state=lambda:{'owned':'changed' if failure=='resource' else 'same'}
+    f.evidence_state=lambda:{'evidence':'changed' if failure=='evidence' else 'same'}
+    monkeypatch.setattr(r,'snapshot',lambda setup,k:b'changed' if failure=='sql' else k.encode())
+    f.manager=NS(active=lambda:('generation',{}),verify=lambda *a:({}, {},{}),boundary=lambda *a,**k:{})
+    monkeypatch.setattr(r.transition,'runtime_isolation',lambda *a,**k:None)
+    if failure=='none':f.compare()
+    else:
+        with pytest.raises(ReviewRefused):f.compare()
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Fixed native diagnostics')
+def test_native_failure_diagnostics_suppress_canary(capsys):
+    from scripts import guarded_release_integration as r
+    def operation():raise ValueError('PRIVATE_SECRET_CANARY')
+    with pytest.raises(ValueError) as error:r.native_step('identity',operation)
+    output=capsys.readouterr().out
+    assert 'PRIVATE_SECRET_CANARY' not in output and 'operation=identity' in output
+    assert error.value.preserve_resources is True
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Mandatory hosted completion accounting')
+@pytest.mark.parametrize('complete',[False,True])
+def test_native_completion_flag_cannot_be_omitted(monkeypatch,capsys,complete):
+    from scripts import guarded_release_integration as r
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    continuity=NS(phases=['OPEN','CLOSED','TALLIED','PUBLISHED'],native_complete=complete,
+        diagnostics=NS(report=Mock()))
+    monkeypatch.setattr(r,'Continuity',lambda:continuity)
+    monkeypatch.setattr(r.gate,'authorize',lambda:None)
+    monkeypatch.setattr(r.gate.guarded,'run',lambda *a,**k:None)
+    monkeypatch.setattr(sys,'argv',['guarded_release_integration.py','--node','/usr/bin/true','--signer','/usr/bin/true'])
+    assert r.main()==(0 if complete else 1)
+    assert ('PASS guarded_release checkpoint=complete' in capsys.readouterr().out)==complete
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Actual private PTY transport')
+def test_managed_fixture_pty_keeps_passphrase_private(capsys):
+    from scripts import guarded_release_integration as r
+    from deployment.local_demo_policy import new_plan,fingerprint
+    from pydantic import SecretStr
+    from contextlib import contextmanager
+    import hashlib
+    plan=new_plan();password=SecretStr('PRIVATE_PTY_SECRET_CANARY')
+    word='STOP OWNED DEMO CONTAINERS '+fingerprint(plan)
+    digest=hashlib.sha256(password.get_secret_value().encode()).hexdigest()
+    # Only the secret's digest, never the secret, is put in the synthetic child's argv.
+    code="import getpass,hashlib;input("+repr('Type '+word+': ')+");p=getpass.getpass('Custody passphrase: ');assert hashlib.sha256(p.encode()).hexdigest()=="+repr(digest)
+    class Manager:
+        def active(self):return 'fixture',{}
+        def verify(self,*a):return {},plan,{}
+        @contextmanager
+        def locked(self,**kw):
+            assert kw=={'controller':False};yield 123
+        def launch(self,python,fd,action):
+            assert fd==123 and action=='stop-containers'
+            return subprocess.call([sys.executable,'-I','-B','-c',code])
+    r.managed_fixture_lifecycle(Manager(),Path(sys.executable),'stop-containers',password)
+    assert password.get_secret_value() not in capsys.readouterr().out
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Identity-bound cleanup and primary failure retention')
+def test_native_cleanup_retains_primary_failure(monkeypatch):
+    from scripts import guarded_release_integration as r
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    primary=ReviewRefused('IDENTITY');cleanup=OSError('PRIVATE_CLEANUP_CANARY')
+    fixture=object.__new__(r.NativeIdentityFixture)
+    fixture.c={'setup':object()};fixture.closure=NS(close=Mock())
+    fixture.managers=[NS(close=Mock(side_effect=cleanup))]
+    fixture.resource_state=lambda:{};fixture.evidence_state=lambda:{}
+    monkeypatch.setattr(r,'snapshot',lambda *a:b'snapshot')
+    monkeypatch.setattr(r,'identity_postgres_continuity',Mock(side_effect=primary))
+    with pytest.raises(ReviewRefused) as error:fixture.run()
+    assert error.value is primary and cleanup in primary.cleanup_failures
+    assert primary.preserve_resources is True
+    fixture.closure.close.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Native fixture eligibility refusal before mutation')
+@pytest.mark.parametrize('failure',['uid','gid','other_account','occupied_destination'])
+def test_native_fixture_eligibility_never_mutates_unverified_account(monkeypatch,failure):
+    from scripts import guarded_release_integration as r,guarded_election_services as services
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    f=object.__new__(r.NativeIdentityFixture)
+    f.accounts={'voting':(30003,30003),'admin':(30002,30002)};f.original=f.accounts['voting']
+    current=dict(f.accounts)
+    if failure=='uid':current['voting']=(30004,30003)
+    elif failure=='gid':current['voting']=(30003,30004)
+    elif failure=='other_account':current['admin']=(30004,30004)
+    monkeypatch.setattr(r.gate,'authorize',lambda:None)
+    monkeypatch.setattr(services,'fixture_accounts',lambda:current)
+    monkeypatch.setattr(r.pwd,'getpwall',lambda:[NS(pw_uid=999)] if failure=='occupied_destination' else [])
+    operation=Mock(side_effect=AssertionError('unverified mutation attempted'))
+    monkeypatch.setattr(r.subprocess,'run',operation)
+    with pytest.raises(ReviewRefused):f.uid_change(30003,999)
+    operation.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Missing retained bootstrap credential refusal')
+def test_retained_bootstrap_missing_kind_refused(lifecycle_capability):
+    f=lifecycle_capability
+    with pytest.raises(ReviewRefused):
+        f.c.RetainedLifecycleBootstrap(f.plan,f.transport,{'ra':f.passwords['ra']})
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Retained bootstrap live authentication wiring')
+def test_retained_bootstrap_live_authentication(lifecycle_capability):
+    from deployment.local_demo_policy import fingerprint
+    f=lifecycle_capability
+    f.cap.verify_started(f.plan,f.ids,confirmation='START OWNED DEMO CONTAINERS '+fingerprint(f.plan))
+    assert f.calls==[('authenticated','ra'),('authenticated','voting'),('authenticated','ra'),('authenticated','voting')]
+    with pytest.raises(ReviewRefused):f.cap.verify_started(f.plan,dict(f.ids,ra='0'*64),confirmation='START OWNED DEMO CONTAINERS '+fingerprint(f.plan))
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Retained controller profile binding')
+def test_retained_bootstrap_rejects_different_controller_profile(lifecycle_capability):
+    f=lifecycle_capability
+    plan=deepcopy(f.plan);plan['identifiers']['profile']='00000000-0000-0000-0000-000000000001'
+    with pytest.raises(ReviewRefused):f.c.RetainedLifecycleBootstrap(plan,f.transport,f.passwords)
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Native diagnostic output failure preservation')
+def test_native_output_failure_cannot_replace_primary(monkeypatch):
+    from scripts import guarded_release_integration as r
+    from unittest.mock import Mock
+    primary=ReviewRefused('IDENTITY')
+    monkeypatch.setattr('builtins.print',Mock(side_effect=OSError('PRIVATE_OUTPUT_CANARY')))
+    def fail():raise primary
+    with pytest.raises(ReviewRefused) as error:r.native_step('identity',fail)
+    assert error.value is primary and primary.preserve_resources
+
+
+@pytest.mark.skipif(sys.platform!='linux' or not hasattr(os,'geteuid') or os.geteuid()!=0
+    or not os.environ.get('EVOTE_TRANSITION_OLD_SOURCE'),reason='Isolated actual manager fixture construction')
+def test_native_setup_uses_actual_generation_manager(lab,materials,monkeypatch):
+    # Real plan probes, encryption, enrollment, file modes and descriptor checks.
+    # NSS/guest/bootstrap substitutes here are unit dependencies, NOT native CI evidence.
+    from scripts import guarded_release_integration as r
+    from types import SimpleNamespace as NS
+    from pydantic import SecretStr
+    from deployment.local_runtime_custody import seal
+    import json
+    data=lab;runtime=json.loads(data['runtime_path'].read_bytes())
+    f=object.__new__(r.NativeIdentityFixture)
+    f.root=data['root']/'native-files';f.root.mkdir(mode=0o700)
+    binary=data['root']/'binary';binary.mkdir(mode=0o700)
+    for name in ('node','signer'):
+        path=binary/name;path.write_bytes(Path('/usr/bin/true').read_bytes());path.chmod(0o555)
+    f.closure=NS(root=binary);f.python=data['python'];f.old=data['old']
+    f.plan=data['plan'];f.password=data['password'];f.accounts={'relay_'+k:v for k,v in runtime['relay_accounts'].items()}
+    f.managers=[];f.transport=NS(ids=runtime['containers'])
+    accounts=dict(runtime['accounts']);accounts.update(f.accounts)
+    monkeypatch.setattr(r.pwd,'getpwnam',lambda name:NS(pw_uid=accounts[name.removeprefix('evote_')][0],
+        pw_gid=accounts[name.removeprefix('evote_')][1]))
+    data['current_boot']['id']=Path('/proc/sys/kernel/random/boot_id').read_text().strip()
+    text=Path.read_text
+    product=runtime['approval']['product_uuid']
+    monkeypatch.setattr(Path,'read_text',lambda path,*a,**k:product
+        if str(path)=='/sys/class/dmi/id/product_uuid' else text(path,*a,**k))
+    def synthetic_bootstrap(plan,ids,payload,password,**kw):
+        copy=deepcopy(payload)
+        copy['setup'].update({k:materials['setup'][k] for k in ('ra_bootstrap','voting_bootstrap')})
+        return seal(plan,copy,password)
+    f.cap=NS(sealed_custody=synthetic_bootstrap)
+    f.c={'evidence':data['root']/'evidence','mirror':data['root']/'mirror','payload':materials,'custody_setup':materials['setup'],
+        'passwords':{k:SecretStr(materials['setup'][k]) for k in ('ra_migrator_login','voting_migrator_login','ra_service_login')}}
+    try:
+        manager,name,value=f.setup('real-files')
+        descriptor,plan,contract=manager.verify(name,f.python)
+        assert manager.active()[0]==name and descriptor['release']==data['old']
+        assert plan==data['plan'] and contract['accounts']==runtime['accounts']
+        assert contract['registry_directory']==str(manager.registry)
+        assert (manager.path(name)/'ready.json').stat().st_mode&0o777==0o600
+    finally:
+        for manager in f.managers:manager.close()
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Pinned PostgreSQL startup identity readiness')
+@pytest.mark.parametrize('failure',['none','wrong_uid','changed_resource'])
+def test_native_readiness_does_not_weaken_identity_admission(monkeypatch,failure):
+    from scripts import guarded_release_integration as r
+    from types import SimpleNamespace as NS
+    values={'containers':{'ra':{'pid':123},'voting':{'pid':124}}};calls=[0]
+    def boundary(*a,**k):
+        calls[0]+=1
+        return {'containers':{'ra':{'pid':999},'voting':{'pid':124}}} if failure=='changed_resource' and calls[0]>1 else values
+    manager=NS(active=lambda:('generation',{}),boundary=boundary)
+    def sample(pid):
+        uid=777 if failure=='wrong_uid' else (0 if calls[0]==1 else 999)
+        return {'uids':[uid]*4}
+    monkeypatch.setattr(r.transition,'process_identity',sample)
+    checked=[]
+    monkeypatch.setattr(r.transition,'database_identity',lambda b,**k:checked.append(b))
+    monkeypatch.setattr(r.time,'sleep',lambda _:None)
+    if failure=='none':
+        r.wait_native_postgres_identity(manager,Path(sys.executable));assert calls[0]==2 and checked==[values]
+    else:
+        with pytest.raises(ReviewRefused):r.wait_native_postgres_identity(manager,Path(sys.executable))
+        assert not checked
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Actual native fixture lifecycle dispatch')
+@pytest.mark.parametrize('action',['run','start-containers','stop-containers'])
+def test_native_lifecycle_requires_observed_postcondition(monkeypatch,action):
+    from scripts import guarded_release_integration as r
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    f=object.__new__(r.NativeIdentityFixture);f.python=object();f.password=object()
+    boundary=Mock(return_value={})
+    f.manager=NS(active=lambda:('selected',{}),boundary=boundary)
+    launch=Mock();ready=Mock()
+    monkeypatch.setattr(r,'managed_fixture_lifecycle',launch)
+    monkeypatch.setattr(r,'wait_native_postgres_identity',ready)
+    f.lifecycle(action,refusal=action=='run')
+    launch.assert_called_once_with(f.manager,f.python,action,f.password,refusal=action=='run')
+    if action=='start-containers':ready.assert_called_once_with(f.manager,f.python)
+    else:ready.assert_not_called()
+    if action=='stop-containers':boundary.assert_called_once_with('selected',f.python,live=False)
+    else:boundary.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform!='linux',reason='Exact runtime isolation refusal attribution')
+@pytest.mark.parametrize('guard_reached',[False,True])
+def test_native_refusal_requires_actual_isolation_collision(monkeypatch,guard_reached):
+    from scripts import guarded_release_integration as r
+    from deployment.local_demo_policy import new_plan
+    from contextlib import contextmanager
+    from pydantic import SecretStr
+    plan=new_plan()
+    monkeypatch.setattr(r.transition,'identity_accounts',lambda _:({'voting':[999,988]},[],[]))
+    monkeypatch.setattr(r.transition,'database_identity',lambda *a,**k:({999},{999},[]))
+    class Manager:
+        def active(self):return 'fixture',{}
+        def verify(self,*a):return {},plan,{}
+        @contextmanager
+        def locked(self,**kw):yield 123
+        def launch(self,python,fd,action):
+            if guard_reached:r.transition.runtime_isolation({}, {},live=True)
+            raise ReviewRefused('OWNERSHIP')
+    if guard_reached:r.managed_fixture_lifecycle(Manager(),Path(sys.executable),'run',SecretStr('unused-fixture-passphrase'),refusal=True)
+    else:
+        with pytest.raises(ReviewRefused):
+            r.managed_fixture_lifecycle(Manager(),Path(sys.executable),'run',SecretStr('unused-fixture-passphrase'),refusal=True)

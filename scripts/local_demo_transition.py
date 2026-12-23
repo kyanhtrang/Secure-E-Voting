@@ -86,7 +86,8 @@ def application(argv=None):
     from backend.crypto.credential_protocol import strict_json
     from scripts.local_demo_preflight import PublicArgumentParser
     parser=PublicArgumentParser(description=__doc__)
-    parser.add_argument('action',choices=('enroll','enroll-stale','reapprove-boot','prepare','activate','rollback','recover','run','manifest'))
+    parser.add_argument('action',choices=('enroll','enroll-stale','reapprove-boot','prepare','activate','rollback','recover','run','manifest',
+        'start-containers','stop-containers','identity','identity-recover'))
     parser.add_argument('--store',type=Path)
     parser.add_argument('--registry',type=Path)
     parser.add_argument('--python',required=True,type=Path)
@@ -100,6 +101,9 @@ def application(argv=None):
     parser.add_argument('--old-plan',type=Path)
     parser.add_argument('--old-runtime',type=Path)
     parser.add_argument('--generation')
+    parser.add_argument('--new-uid',type=int)
+    parser.add_argument('--identity-review',type=Path)
+    parser.add_argument('--transaction')
     manager=None
     try:
         args=parser.parse_args(argv); safe_environment()
@@ -117,11 +121,33 @@ def application(argv=None):
             release=strict_json(read(args.release))
             require(digest(canonical(release)) == args.release_digest,'SOURCE')
         manager=Generations(args.store,args.registry)
-        with manager.locked(controller=args.action != 'run') as gate_fd:
-            if args.action == 'run': return manager.launch(python,gate_fd)
+        lifecycle=args.action in {'run','start-containers','stop-containers'}
+        identity_action=args.action in {'identity','identity-recover'}
+        with manager.locked(controller=not lifecycle,identity_transaction=identity_action) as gate_fd:
+            if lifecycle: return manager.launch(python,gate_fd,args.action)
             if args.action == 'recover':
                 print('RECONCILED generation='+manager.recover(python)); return 0
             require(sys.stdin.isatty(),'APPROVAL_REQUIRED')
+            if identity_action:
+                if args.action=='identity':
+                    require(args.new_uid is not None and args.identity_review is not None,'CONFIG')
+                    request,evidence=manager.identity_begin_request(python,args.new_uid,args.identity_review)
+                    print('REVIEW '+canonical(request).decode(),flush=True)
+                    transaction=manager.identity_begin(python,request,evidence,input('Type IDENTITY_BEGIN '+digest(canonical(request))+': '))
+                    # A separately authorized operator uses a second console.
+                    # No NSS tool, shell command or ownership repair is executed.
+                    input('Barrier durable; retain this console and locks. Complete only the independently authorized UID procedure, then press Enter: ')
+                else:
+                    require(args.transaction is not None,'CONFIG');transaction=args.transaction
+                    if manager.identity_recovery_mode(python,transaction)=='before':
+                        request=manager.identity_resume_request(python,transaction)
+                        print('REVIEW '+canonical(request).decode(),flush=True)
+                        manager.identity_resume(python,request,input('Type IDENTITY_RESUME '+digest(canonical(request))+': '))
+                        input('Barrier retained and locks held. Complete only the independently authorized UID procedure, then press Enter: ')
+                request,evidence=manager.identity_commit_request(python,transaction)
+                print('REVIEW '+canonical(request).decode(),flush=True)
+                name=manager.identity_commit(python,request,evidence,input('Type IDENTITY_COMMIT '+digest(canonical(request))+': '))
+                print('COMPLETE generation='+name);return 0
             host_review=None
             if args.action in {'enroll-stale','reapprove-boot'}:
                 host_review=input('Type current independently reviewed host acknowledgement: ')

@@ -383,7 +383,7 @@ def election(node, signer, state, *, maintenance=None, validation_assets=None, *
                 if maintenance is None: return
                 maintenance(phase,plan=plan,payload=payload,custody_setup=custody_setup,apps=apps,closure=closure,
                     directory=directory,setup=setup,factories=factories,transport=transport,evidence=evidence,mirror=mirror,
-                    passwords=context['passwords'])
+                    passwords=context['passwords'],lifecycle_bootstrap=context['lifecycle_bootstrap'])
                 # Normal reauthentication is OUTSIDE the maintenance snapshot.
                 controller_session=guard.http(admin_origin,'/api/v1/admin/auth/login',200,method='POST',
                     data={'username':payload['verifiers']['admin']['username'],'password':admin_password})['access_token']
@@ -459,6 +459,10 @@ def election(node, signer, state, *, maintenance=None, validation_assets=None, *
             with final_operation(owner+'_invalidation',401):
                 guard.http(admin_origin,'/api/v1/admin/auth/me',401,token=bearer)
         checkpoint(state,'acl')
+        if maintenance is not None:
+            maintenance.finish(plan=plan,payload=payload,custody_setup=custody_setup,apps=apps,closure=closure,
+                directory=directory,setup=setup,factories=factories,transport=transport,evidence=evidence,mirror=mirror,
+                passwords=context['passwords'],lifecycle_bootstrap=context['lifecycle_bootstrap'])
         # Browser/frontend contexts close before service pidfds, then the public
         # execution closure, relays and exact CI-owned DB resources (outer scope).
     checkpoint(state,'cleanup')

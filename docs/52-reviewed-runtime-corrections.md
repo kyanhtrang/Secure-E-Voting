@@ -491,3 +491,142 @@ it rejects the final integration delta, while the corrected exact policy accepts
 it. Unapproved content at a permitted path still fails independent manifest
 verification. No production validation behavior besides this enumerated boundary
 and necessary fingerprint coverage is changed by this correction.
+
+## Bounded identity extension: review and validation boundary
+
+This uncommitted extension adds only managed start-containers/stop-containers
+and Voting UID identity/identity-recover operations. It is not VMware permission.
+New manager/CLI bytes require a new independently approved release inventory,
+source fingerprint, plan and coordinator tool digest. The historical release and
+its original artifacts are never edited. No broad source-path exception is added.
+
+Identity phases are: validated -> separately authorized begin -> fsynced intent
+barrier -> separately authorized operator change -> verified post-state ->
+synchronized matched generation -> atomic selector -> durable audit -> complete.
+The intent, host observation, identity proof, descriptor, audit and completion
+records remain root-private and hash-linked. Completion does not delete evidence.
+All managed dispatch checks the barrier after taking the stable gate. Lifecycle
+children inherit that gate until they exit; each takes the unchanged controller
+lock itself. Trusted root invoking archived code directly is outside this model.
+
+Evidence is cooperative/bounded (4096 processes, one million filesystem entries,
+300-second scan budget, bounded individual reads), not an atomic host census or
+guaranteed hard I/O timeout. Incomplete/racing evidence refuses authorization.
+Production ownership, all process UID/GID fields and supplementary groups remain
+checked. Host UID and GID domains are not conflated. Normal application launch
+uses verified live mappings; maintenance quiescence retains no namespace exemption.
+
+Local synthetic host/guest adapters do not establish VMware or full PostgreSQL
+continuity. Native account-tool fixtures operate only in private disposable
+chroots; real workstation and VMware accounts must never be used. Process death,
+simulated filesystem errors and actual power-loss durability are distinct gates.
+The existing default full election, both Admin invalidation checks and four
+retained continuity phases remain mandatory for future hosted acceptance.
+
+Prepared integration hook: identity_postgres_continuity(phase, context, operation)
+uses the existing real SQL snapshot machinery, requires two issuances and two
+accepted ballots for the actual election, validates its exact phase and brackets
+the reviewed fixture operation with container/network/volume-inode/evidence/SQL
+comparisons. An isolated reviewed operator fixture must supply the operation; it
+is not automatically scheduled by the default workflow and unit mocks are not
+PostgreSQL evidence. The operation must use the real begin/commit protocol, stop
+and restart the same owned DBs with retained secrets, and restart relay leases.
+After wiring that fixture in hosted execution, retain all four default continuity
+phases and independent tally/publication verification. Live Docker, complete
+identity-plus-PostgreSQL execution and physical power loss remain separate gates.
+
+## Mandatory native identity gate (unpublished candidate)
+
+The full retained journey now invokes a native identity fixture only after the
+four continuity phases, final receipts and both Admin invalidation/ACL gates.
+The unchanged default election does not perform account remediation.
+
+The guarded resource controller authenticates its actual creation bootstrap
+secrets against each retained cluster. A root, process-local capability binds
+the secrets to the approved profile/plan resource fields and exact container
+IDs. It returns encrypted custody only for an explicitly confirmed start/stop
+operation after verifying the required live/cold owned state. It is not passed
+to application configurations, pickled, logged or placed in an environment.
+The existing private container secret-injection mechanism is unchanged.
+
+The native fixture closes election workers and their registered public ACL,
+retains the private evidence directory, and creates a separate clean execution
+closure. It first stops databases through an enrolled matched generation.
+Full production identity/resource evidence is required before any account
+change. An unavailable/ineligible host fails the mandatory job, never skips.
+
+On an eligible disposable CI runner only, the fixture reserves the free pinned
+PostgreSQL UID for the dedicated Voting account as a controlled negative setup.
+No application is launched with this overlap: the actual manager must refuse
+run with OWNERSHIP, and its selected controller must successfully stop the same
+databases. This is NOT an operational deployment/remediation instruction.
+
+The fixture then performs the actual authorized BEGIN/operator UID change/COMMIT
+under the generation and controller locks. It compares exact plan/ciphertext
+bytes and identity lineage, restarts the same databases via the selected
+controller, and compares nonempty SQL/role/ACL/resource/evidence observations
+after restart, activation and compatible historical rollback. The original
+application keys and database credentials are not regenerated.
+
+Lifecycle confirmations and the fixture vault passphrase travel only over a
+private in-memory PTY; echo must be disabled before the passphrase is written.
+No plaintext credential artifact or raw console/error transcript is emitted.
+
+Successful cleanup verifies the remediated NSS identity, stops owned relays and
+databases, checks quiescence and closes only registered execution resources.
+The disposable account is retained for runner teardown, never automatically
+reversed. Ambiguous/failing remediation preserves resources and fails the job.
+The native completion flag is mandatory for guarded_release completion; unit
+wiring tests and absent Docker are not native acceptance evidence.
+
+Historical source allowance: exactly twenty explicit paths, adding only
+scripts/guarded_local_runtime_ci.py. This path permission does not approve
+arbitrary content; independent manifests, source binding and authorizations
+remain required. Local mocked controls do not establish hosted native success.
+
+## Bounded Ubuntu systemd compatibility correction (unpublished)
+
+One installed Ubuntu 24.04/systemd 255 unit-set assessment covered 276 regular
+units: the former checker admitted 274 and refused uuidd's PrivateUsers boolean
+and cloud-init-hotplugd's logical ExecStart continuation. Graph regression also
+identified standard rfkill .device dependencies. These are handled generically,
+not by service-name exceptions; standard resources are never changed or masked.
+
+A PrivateUsers resource is classified as demonstrably unrelated only with a
+known system-manager domain, systemd 255 boolean minimal-mapping semantics,
+resolved non-root static User/Group and supplementary groups, disjoint
+root/own/nobody UID mapping, matching kernel overflow IDs, protected executable
+bytes without set-ID/file capabilities/privileged prefixes or shell wrappers,
+and visible canonical resource paths with nonconflicting ownership. Strict
+filesystem/home protection is required. Fresh NSS rechecks bind that evidence.
+The proof is hashed with the unit/activation evidence, not emitted as diagnostics.
+
+Full filesystem ownership/ACL, live process/mapping, source, contract, approval
+and transaction checks still apply. Classification does not attest arbitrary
+program behaviour and does not assume namespace creation succeeded. User alone
+never establishes irrelevance. Opaque roots, dynamic/unknown identities,
+unsupported namespace modes, capability escapes, missing paths or ambiguous
+overrides remain refusals. User-manager/system-manager name collisions cannot
+borrow the system-manager mapping rule.
+
+Logical systemd continuations and comments use one shared reader for identity,
+alias and activation checks. Device activation nodes remain in the graph.
+Local installed-unit and collector tests are not complete host eligibility or
+native retained PostgreSQL evidence. WSL without Docker, DMI identity and the
+twelve disposable accounts cannot execute the complete production eligibility
+ceremony. No admission requirement is bypassed to compensate.
+
+## Template-origin provenance and aggregate regression
+
+Filesystem unit records now retain the verified canonical source unit as well
+as the observed concrete/alias name. DefaultInstance is validated against that
+template origin, not silently ignored or required to occur on an uninstantiated
+alias filename. Explicit instances remain independent of the installation
+default; both activation paths are inspected. Invalid origins, unit-type changes,
+malformed defaults and conflicting identities refuse.
+
+The mandatory root Linux regression collects the complete available systemd
+search-root set, enabled aliases, runtime/generated units and drop-ins, and
+validates the aggregate relationship graph. Per-file compatibility results do
+not replace this check. The regression is in the existing mandatory zero-skip
+Linux test inventory; no new workflow or optional admission bypass is added.

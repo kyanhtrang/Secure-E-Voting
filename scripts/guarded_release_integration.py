@@ -22,6 +22,7 @@ from uuid import uuid4
 ROOT=Path(__file__).resolve().parents[1]
 sys.path.insert(0,str(ROOT))
 from pydantic import SecretStr
+import psycopg
 from psycopg import sql
 from deployment.local_demo_policy import canonical, fingerprint, require, ROLE_DATABASE, SERVICES
 from deployment.local_runtime_custody import seal,unseal,Custody
@@ -147,6 +148,54 @@ def snapshot(setup,kind):
             "SELECT p.oid,p.proowner,p.proacl::text,p.proconfig FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname NOT LIKE 'pg_%' ORDER BY p.oid"):
             observations.append(conn.execute(query).fetchall())
     return hashlib.sha256(repr(observations).encode()).digest()
+
+
+def identity_postgres_continuity(phase,context,operation):
+    """Prepared hosted-fixture boundary, NOT a VM command or automatic migration.
+
+    The reviewed fixture operation must stop/restart the same resources and run
+    the actual identity ceremony/operator fixture. No default election ordering
+    changes. Real SQL snapshots bracket the *whole* operation, not each step.
+    This callable is deliberately not an arbitrary-command CLI facility.
+    """
+    gate.authorize()
+    require(phase in {'OPEN','CLOSED','TALLIED','PUBLISHED'},'CONFIG')
+    import pwd,grp
+    setup=context['setup'];transport=context['transport'];source=transport.source
+    def identities():
+        values={}
+        for kind in ('ra','voting'):
+            source.verify_container(kind)
+            endpoint=transport._collect(kind)
+            volume=source.inspect('--type=volume',context['plan']['databases'][kind]['volume'])
+            path=Path(volume['Mountpoint']);info=path.stat()
+            values[kind]=dict(container=endpoint.container_id,network=endpoint.network_id,
+                volume=volume,volume_inode=[info.st_dev,info.st_ino,info.st_uid,info.st_gid])
+        return values
+    def evidence():
+        return {str(p):hashlib.sha256(p.read_bytes()).hexdigest() for folder in (context['evidence'],context['mirror']) for p in folder.iterdir()}
+    # These are actual PostgreSQL observations, not JSON retained-state sentinels.
+    election=context['apps'].launches['admin_transitions']['election_bundle']['manifest']['election_id']
+    for kind,query in (('ra','SELECT count(*) FROM ra.blind_issuances WHERE election_id=%s'),('voting','SELECT count(*) FROM voting.accepted_ballots WHERE election_id=%s')):
+        with setup(kind)() as conn:
+            conn.rollback();conn.execute('SET TRANSACTION READ ONLY');conn.execute('SET LOCAL ROLE '+kind+'_owner')
+            require(conn.execute(query,(election,)).fetchone()[0]>=2,'IDENTITY')
+            if kind=='voting':require(conn.execute('SELECT status::text FROM voting.elections WHERE election_id=%s',(election,)).fetchone()==(phase,),'IDENTITY')
+    before={kind:snapshot(setup,kind) for kind in ('ra','voting')};resources=identities();files=evidence()
+    old=pwd.getpwnam('evote_voting');memberships=sorted(g.gr_gid for g in grp.getgrall() if old.pw_name in g.gr_mem)
+    manager,name,python=operation()
+    descriptor,plan,runtime=manager.verify(name,python)
+    require(manager.identity_origin(name) is not None and manager.active()[0]==name,'IDENTITY')
+    current=pwd.getpwnam('evote_voting')
+    require(old.pw_uid!=current.pw_uid and old.pw_gid==current.pw_gid and old.pw_dir==current.pw_dir and old.pw_shell==current.pw_shell
+        and sorted(g.gr_gid for g in grp.getgrall() if current.pw_name in g.gr_mem)==memberships
+        and runtime['accounts']['voting']==[current.pw_uid,current.pw_gid],'IDENTITY')
+    require(plan['identifiers']==context['plan']['identifiers'] and identities()==resources,'IDENTITY')
+    require(all(snapshot(setup,kind)==value for kind,value in before.items()) and evidence()==files,'IDENTITY')
+    # Applicable tally/publication verification remains in the surrounding
+    # existing real-election journey; this checkpoint never substitutes for it.
+    print('PASS guarded_release checkpoint=identity_fixture_'+phase,flush=True)
+    return descriptor
 
 
 
@@ -321,8 +370,394 @@ def _uid_refusal_evidence(error,runtime,anchors):
         except BaseException:pass
 
 
+
+NATIVE_STEPS=frozenset({'fixture_setup','eligibility','eligibility_services','eligibility_postgres','complete','cold_stop','overlap_setup','overlap_refusal','identity',
+    'restart','activation','incompatible_rollback','rollback','continuity','cleanup'})
+
+
+def native_step(label,operation):
+    require(label in NATIVE_STEPS,'CONFIG')
+    try:result=operation()
+    except BaseException as error:
+        # Never serialize errors, private controller values or subprocess output.
+        error.preserve_resources=True
+        try:
+            if getattr(error,'native_reported',False) is not True:
+                print('FAIL guarded_identity_native operation='+label+' exception_kind='+gate.exception_kind(error)
+                    +' refusal_code='+transition.refusal_details(error)['refusal_code'],flush=True)
+                error.native_reported=True
+        except BaseException:pass
+        raise
+    print('PASS guarded_identity_native operation='+label,flush=True)
+    return result
+
+
+def managed_fixture_lifecycle(manager,python,action,password,*,refusal=False):
+    """Gate precedes selection; child inherits it, never double-acquires it."""
+    require(action in {'run','start-containers','stop-containers'} and (not refusal or action=='run'),'CONFIG')
+    with manager.locked(controller=False) as gate_fd:
+        return managed_fixture_locked(manager,python,action,password,gate_fd,refusal=refusal)
+
+
+def managed_fixture_locked(manager,python,action,password,gate_fd,*,refusal=False):
+    """Actual selected controller, real PTY, private in-memory input only."""
+    import pty,select,signal,termios
+    _,plan,_=manager.verify(manager.active()[0],python)
+    pid,channel=pty.fork()
+    if pid==0:
+        collision=[False]
+        def observe(frame,event,arg):
+            # Passive exception evidence from the actual guard. An unrelated
+            # OWNERSHIP refusal must not satisfy this regression checkpoint.
+            if frame.f_code is transition.runtime_isolation.__code__ and event=='exception':
+                value=arg[1];local=frame.f_locals
+                if isinstance(value,transition.ReviewRefused) and value.code=='OWNERSHIP' and {'uids','gids','accounts'}<=set(local):
+                    accounts=local['accounts']
+                    collision[0]=bool(set(local['uids'])&{a[0] for a in accounts.values()}
+                        or set(local['gids'])&{a[1] for a in accounts.values()})
+            return observe
+        try:
+            if refusal:sys.settrace(observe)
+            try:status=manager.launch(python,gate_fd,action)
+            finally:sys.settrace(None)
+            os._exit(0 if status==0 else 2)
+        except transition.ReviewRefused as error:
+            if refusal and error.code=='OWNERSHIP' and collision[0]:
+                os.write(1,b'EXPECTED_ISOLATION_REFUSAL\n');os._exit(42)
+            os._exit(2)
+        except BaseException:os._exit(2)
+    pidfd=os.pidfd_open(pid);reaped=False;buffer=bytearray();confirmed=False;secret=False
+    deadline=time.monotonic()+240
+    try:
+        while time.monotonic()<deadline:
+            ready=select.select([channel],[],[],.25)[0]
+            if ready:
+                try:data=os.read(channel,4096)
+                except OSError:data=b''
+                buffer.extend(data);require(len(buffer)<=65536,'CONFIG')
+                if not refusal and not confirmed and b'Type ' in buffer and b': ' in buffer:
+                    word=action.split('-')[0].upper()+' OWNED DEMO CONTAINERS '+fingerprint(plan)
+                    require(word.encode() in buffer,'APPROVAL_REQUIRED')
+                    os.write(channel,word.encode()+b'\n');confirmed=True
+                if not refusal and not secret and b'Custody passphrase: ' in buffer:
+                    require(confirmed and not termios.tcgetattr(channel)[3]&termios.ECHO,'OWNERSHIP')
+                    os.write(channel,password.get_secret_value().encode()+b'\n');secret=True
+            child,status=os.waitpid(pid,os.WNOHANG)
+            if child:
+                reaped=True
+                if refusal:
+                    require(os.waitstatus_to_exitcode(status)==42 and b'EXPECTED_ISOLATION_REFUSAL' in buffer,'LIFECYCLE')
+                else:
+                    if os.waitstatus_to_exitcode(status)!=0:
+                        import re
+                        codes=re.findall(rb'REFUSED local_runtime code=([A-Z_]+)',bytes(buffer))
+                        code=codes[-1].decode('ascii') if codes else 'LIFECYCLE'
+                        raise transition.ReviewRefused(code if code in transition.CODES else 'LIFECYCLE')
+                    require(confirmed and secret,'LIFECYCLE')
+                return
+        require(False,'LIFECYCLE')
+    finally:
+        buffer.clear()
+        if not reaped:
+            # Only this exclusively created launcher is signalled. Its inherited
+            # gate remains held until the selected controller is reaped.
+            try:signal.pidfd_send_signal(pidfd,signal.SIGTERM)
+            except ProcessLookupError:pass
+            os.waitpid(pid,0)
+        os.close(pidfd);os.close(channel)
+
+
+
+def wait_native_postgres_identity(manager,python):
+    # Readiness only, never admission. The subsequent manager run/isolation
+    # operation reobserves everything independently. Do not retry ownership
+    # metadata failures or perform any repair/start/restart here.
+    deadline=time.monotonic()+90;baseline=None
+    while time.monotonic()<deadline:
+        boundary=manager.boundary(manager.active()[0],python,live=True)
+        require(set(boundary['containers'])=={'ra','voting'},'IDENTITY')
+        observed=canonical(boundary)
+        if baseline is None:baseline=observed
+        require(observed==baseline,'IDENTITY')
+        samples=[]
+        try:
+            for value in boundary['containers'].values():samples.append(transition.process_identity(value['pid']))
+        except transition.ReviewRefused:
+            time.sleep(.1);continue  # A raced observation cannot authorize anything.
+        require(all(set(sample['uids']) in ({0},{999}) for sample in samples),'IDENTITY')
+        if all(set(sample['uids'])=={999} for sample in samples):
+            transition.database_identity(boundary,live=True)
+            return
+        time.sleep(.1)
+    require(False,'LIFECYCLE')
+
+
+class NativeIdentityFixture:
+    """CI-owned account fixture. Never selectable for a VM or arbitrary account."""
+    def __init__(self,context):
+        gate.authorize()
+        from scripts.guarded_election_services import fixture_accounts,fixture_host_snapshot,fixture_select
+        self.c=context;self.transport=context['transport'];self.cap=context['lifecycle_bootstrap']
+        require(isinstance(self.cap,gate.guarded.RetainedLifecycleBootstrap),'ROLE')
+        import fcntl,stat
+        self.account_lock=os.open('/run/evote-hosted-identity.lock',os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+        info=os.fstat(self.account_lock)
+        require(info.st_uid==0 and info.st_nlink==1 and stat.S_ISREG(info.st_mode)
+            and stat.S_IMODE(info.st_mode)==0o600,'OWNERSHIP')
+        fcntl.flock(self.account_lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        self.accounts=fixture_accounts();self.original=self.accounts['voting']
+        self.new_uid=fixture_select(*fixture_host_snapshot())['voting']
+        self.closure=gate.ExecutionClosure(context['plan'],context['closure'].root/'signer',
+            validation_assets=assets(context['closure'].root/'node'))
+        self.python=self.closure.root/'python/bin/python3';self.managers=[];self.changed=False
+        self.root=context['directory']/'native-identity';self.root.mkdir(mode=0o700)
+        self.password=SecretStr(secrets.token_urlsafe(48))
+        self.old=transition.identity(self.closure.root/'historical',OLD)
+        self.new=transition.identity(self.closure.root/'source',os.environ['GITHUB_SHA'])
+        self.plan=transition.probe(self.old,self.python,'build',identifiers=context['plan']['identifiers'])
+        self.runtime=None;self.manager=None
+
+    def relay(self,start):
+        for kind in (('ra','voting') if start else ('voting','ra')):
+            (self.transport.start_one if start else self.transport.stop_one)(kind)
+
+    def setup(self,name,action='start-containers'):
+        import grp
+        base=self.root/name;base.mkdir(mode=0o700)
+        registry=base/'registry';registry.mkdir(mode=0o700)
+        store=base/'generations';store.mkdir(mode=0o700)
+        inputs=base/'inputs';inputs.mkdir(mode=0o700)
+        manager=transition.Generations(store,registry);self.managers.append(manager)
+        leaf=base/('evote-local-'+self.plan['identifiers']['profile'].replace('-',''));leaf.mkdir(mode=0o700)
+        runtime=dict(approval=dict(plan_digest=fingerprint(self.plan),
+            machine_id=Path('/etc/machine-id').read_text().strip(),
+            product_uuid=Path('/sys/class/dmi/id/product_uuid').read_text().strip().lower(),
+            boot_id=Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+            host_review='APPROVED dedicated VM; no shares; no host DB forwarding; dedicated pinned SSH'),
+            containers=dict(self.transport.ids),accounts={k:[pwd.getpwnam('evote_'+k).pw_uid,pwd.getpwnam('evote_'+k).pw_gid] for k in SERVICES},
+            relay_accounts={k:list(self.accounts['relay_'+k]) for k in ('ra','voting')},
+            custody_directory=str(leaf),registry_directory=str(registry),tally_evidence=str(self.c['evidence']),publisher_evidence=str(self.c['mirror']),
+            python=str(self.python),python_digest=transition.digest(self.python.read_bytes()),
+            node=str(self.closure.root/'node'),node_digest=transition.digest((self.closure.root/'node').read_bytes()),
+            signer=str(self.closure.root/'signer'),signer_digest=transition.digest((self.closure.root/'signer').read_bytes()))
+        payload=json.loads(canonical(self.c['payload']))
+        payload['setup']={k:v for k,v in self.c['custody_setup'].items() if k not in {'ra_bootstrap','voting_bootstrap'}}
+        for role in ('ra_migrator_login','voting_migrator_login','ra_service_login'):
+            payload['setup'][role]=self.c['passwords'][role].get_secret_value()
+        cipher=self.cap.sealed_custody(self.plan,self.transport.ids,payload,self.password,action=action,
+            confirmation=action.split('-')[0].upper()+' OWNED DEMO CONTAINERS '+fingerprint(self.plan))
+        for path,raw in ((leaf/'custody.enc',cipher),(inputs/'evote-local-demo-plan.json',canonical(self.plan)),
+            (inputs/'evote-local-runtime.json',canonical(runtime))):
+            manager.write(path,raw)
+        public=Custody.public_inventory(payload);ids=key_ids(self.plan)
+        for filename,value in {'public-key-fingerprints.json':public,'public-trust.json':dict(authority=public['manifest_signing']['pin'],
+            evidence=public['evidence_signing']['pin'],evidence_key_id=ids['evidence'],publication=public['publication_signing']['pin'],publication_key_id=ids['publication'])}.items():
+            manager.write(registry/filename,canonical(value))
+        payload.clear()
+        with manager.locked():
+            request=manager.describe('ENROLL',self.python,release=self.old,plan_path=inputs/'evote-local-demo-plan.json',runtime_path=inputs/'evote-local-runtime.json')
+            name=manager.enroll(self.old,inputs/'evote-local-demo-plan.json',inputs/'evote-local-runtime.json',self.python,self.password,
+                'ENROLL '+transition.digest(canonical(request)))
+        return manager,name,runtime
+
+    def lifecycle(self,action,refusal=False):
+        managed_fixture_lifecycle(self.manager,self.python,action,self.password,refusal=refusal)
+        if action=='start-containers':wait_native_postgres_identity(self.manager,self.python)
+        elif action=='stop-containers':
+            self.manager.boundary(self.manager.active()[0],self.python,live=False)
+
+    def uid_change(self,expected,new):
+        gate.authorize()
+        require(type(expected) is int and type(new) is int and 0<new<2**32-1 and expected!=new,'IDENTITY')
+        from scripts.guarded_election_services import fixture_accounts
+        current=fixture_accounts()
+        require(current['voting']==(expected,self.original[1]) and
+            all(current[k]==v for k,v in self.accounts.items() if k!='voting'),'IDENTITY')
+        require(not any(p.pw_uid==new for p in pwd.getpwall()),'IDENTITY')
+        result=subprocess.run(['/usr/sbin/usermod','--uid',str(new),'evote_voting'],
+            stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=15,cwd='/',
+            env={'PATH':'/usr/sbin:/usr/bin:/sbin:/bin','HOME':'/nonexistent','LANG':'C.UTF-8'})
+        require(result.returncode==0,'OWNERSHIP');self.changed=True
+        current=fixture_accounts()
+        require(current['voting']==(new,self.original[1]) and
+            all(current[k]==v for k,v in self.accounts.items() if k!='voting'),'IDENTITY')
+
+    def review(self,runtime):
+        procedure=transition.digest(canonical(dict(version=1,binary=transition.digest(
+            transition.bounded_bytes('/usr/sbin/usermod',1000000)),
+            argv=['/usr/sbin/usermod','--uid',str(self.new_uid),'evote_voting'])))
+        review=dict(ack=transition.IDENTITY_REVIEW,mounts=transition.digest(transition.bounded_bytes('/proc/self/mountinfo',1000000)),
+            procedure=procedure,scope=['local-nss','all-visible-filesystem-metadata-acls','proc-identities','systemd-cron','no-opaque-account-resources'])
+        path=self.root/'host-review.json'
+        self.manager.write(path,canonical(review))
+        return path
+
+    def operate(self):
+        self.stage='eligibility'
+        # Close old workers and their registered public traversal ACL before
+        # evaluating eligibility. The election/evidence directory is retained.
+        self.c['apps'].close();self.c['closure'].close();self.relay(False)
+        self.manager,_,self.runtime=self.setup('eligibility',action='stop-containers')
+        name,_=self.manager.active()
+        transition.runtime_isolation(self.runtime,self.manager.boundary(name,self.python,live=True),live=True)
+        native_step('cold_stop',lambda:self.lifecycle('stop-containers'))
+        profile=self.review(self.runtime)
+        with self.manager.locked():
+            boundary=self.manager.boundary(self.manager.active()[0],self.python,live=False)
+            # Both the original fixture UID and the verified pinned DB UID must
+            # have no unrelated ownership/ACL/resource state before test setup.
+            native_step('eligibility_services',lambda:transition.identity_evidence(
+                self.runtime,boundary,self.new_uid,self.original[0],profile,self.manager.root))
+            native_step('eligibility_postgres',lambda:transition.identity_evidence(
+                self.runtime,boundary,self.new_uid,999,profile,self.manager.root))
+            require(not any(entry.pw_uid==999 for entry in pwd.getpwall()),'IDENTITY')
+            native_step('eligibility',lambda:None)
+            self.uid_change(self.original[0],999)
+        self.manager,origin,self.runtime=self.setup('overlap')
+        native_step('overlap_setup',lambda:self.lifecycle('start-containers'))
+        native_step('overlap_refusal',lambda:self.lifecycle('run',refusal=True))
+        native_step('cold_stop',lambda:self.lifecycle('stop-containers'))
+        before_plan=transition.private_read(self.manager.path(origin)/'evote-local-demo-plan.json')
+        _,_,origin_runtime=self.manager.verify(origin,self.python)
+        before_cipher=transition.private_read(Path(origin_runtime['custody_directory'])/'custody.enc')
+        self.stage='identity'
+        with self.manager.locked(identity_transaction=True):
+            request,evidence=self.manager.identity_begin_request(self.python,self.new_uid,profile)
+            transaction=self.manager.identity_begin(self.python,request,evidence,'IDENTITY_BEGIN '+transition.digest(canonical(request)))
+            self.uid_change(999,self.new_uid)
+            request,evidence=self.manager.identity_commit_request(self.python,transaction)
+            identity=self.manager.identity_commit(self.python,request,evidence,'IDENTITY_COMMIT '+transition.digest(canonical(request)))
+            descriptor,_,runtime=self.manager.verify(identity,self.python)
+            require(descriptor['schema']==2 and self.manager.identity_origin(identity)==identity
+                and transition.private_read(self.manager.path(identity)/'evote-local-demo-plan.json')==before_plan
+                and transition.private_read(Path(runtime['custody_directory'])/'custody.enc')==before_cipher,'IDENTITY')
+        native_step('identity',lambda:None)
+        native_step('restart',lambda:self.lifecycle('start-containers'))
+        self.relay(True);self.compare()
+        for action in ('activation','rollback'):
+            self.stage=action
+            self.relay(False)
+            with self.manager.locked():
+                if action=='activation':
+                    req=self.manager.describe('PREPARE',self.python,release=self.new)
+                    target=self.manager.prepare(self.new,self.python,self.password,'PREPARE '+transition.digest(canonical(req)))
+                    req=self.manager.describe('ACTIVATE',self.python,name=target)
+                    self.manager.switch(target,self.python,self.password,'ACTIVATE '+transition.digest(canonical(req)))
+                    # A correctly confirmed request still cannot roll back to
+                    # the incompatible pre-remediation UID generation.
+                    active_before=self.manager.active()[0]
+                    invalid=self.manager.describe('ROLLBACK',self.python,name=origin)
+                    try:
+                        self.manager.switch(origin,self.python,self.password,
+                            'ROLLBACK '+transition.digest(canonical(invalid)),rollback=True)
+                    except transition.ReviewRefused as error:require(error.code in {'LIFECYCLE','IDENTITY'},'IDENTITY')
+                    else:require(False,'IDENTITY')
+                    require(self.manager.active()[0]==active_before,'IDENTITY')
+                    native_step('incompatible_rollback',lambda:None)
+                else:
+                    req=self.manager.describe('ROLLBACK',self.python,name=identity)
+                    self.manager.switch(identity,self.python,self.password,'ROLLBACK '+transition.digest(canonical(req)),rollback=True)
+            self.relay(True);self.compare();native_step(action,lambda:None)
+        self.stage='continuity'
+        return self.manager,self.manager.active()[0],self.python
+
+    def resource_state(self):
+        values={}
+        for kind in ('ra','voting'):
+            self.transport.source.verify_container(kind)
+            endpoint=self.transport._collect(kind)
+            volume=self.transport.source.inspect('--type=volume',self.c['plan']['databases'][kind]['volume'])
+            info=Path(volume['Mountpoint']).stat()
+            values[kind]=dict(container=endpoint.container_id,network=endpoint.network_id,volume=volume,
+                inode=[info.st_dev,info.st_ino,info.st_uid,info.st_gid])
+        return values
+
+    def evidence_state(self):
+        return {str(path):hashlib.sha256(path.read_bytes()).hexdigest()
+            for folder in (self.c['evidence'],self.c['mirror']) for path in folder.iterdir()}
+
+    def compare(self):
+        # Wait only for expected server startup before the strict credential
+        # and SQL oracle. Bad authentication is not a readiness condition.
+        for kind in ('ra','voting'):
+            deadline=time.monotonic()+90
+            while True:
+                self.transport.verify(kind)
+                try:
+                    with self.c['setup'](kind)() as conn:
+                        conn.rollback();conn.execute('SET TRANSACTION READ ONLY');conn.execute('SELECT 1')
+                    break
+                except psycopg.OperationalError as error:
+                    pg=getattr(error,'pgconn',None)
+                    require(error.sqlstate in {None,'57P03'} and pg is not None
+                        and not pg.used_password and time.monotonic()<deadline,'LIFECYCLE')
+                    time.sleep(.25)
+        self.cap.verify_started(self.c['plan'],self.transport.ids,
+            confirmation='START OWNED DEMO CONTAINERS '+fingerprint(self.c['plan']))
+        for service,spec in SERVICES.items():
+            for role in spec['roles']:
+                kind=ROLE_DATABASE[role]
+                factory=connection_factory(self.c['plan'],service,role,self.c['passwords'][role],
+                    boundary=lambda kind=kind:self.transport.verify(kind))
+                with factory():pass
+        require(self.resource_state()==self.resources and self.evidence_state()==self.files,'IDENTITY')
+        require(all(snapshot(self.c['setup'],kind)==value for kind,value in self.before.items()),'IDENTITY')
+        name,_=self.manager.active();_,_,runtime=self.manager.verify(name,self.python)
+        transition.runtime_isolation(runtime,self.manager.boundary(name,self.python,live=True),live=True)
+
+    def run(self):
+        self.stage='continuity'
+        try:
+            self.before={k:snapshot(self.c['setup'],k) for k in ('ra','voting')}
+            self.resources=self.resource_state();self.files=self.evidence_state()
+            result=identity_postgres_continuity('PUBLISHED',self.c,self.operate)
+            native_step('continuity',lambda:None)
+            self.stage='cleanup'
+            self.relay(False)
+            self.lifecycle('stop-containers')
+            name,_=self.manager.active();_,_,runtime=self.manager.verify(name,self.python)
+            transition.quiescent(runtime)
+            require(pwd.getpwnam('evote_voting').pw_uid==self.new_uid,'IDENTITY')
+            return result
+        except BaseException as error:
+            error.preserve_resources=True
+            try:
+                if getattr(error,'native_reported',False) is not True:
+                    print('FAIL guarded_identity_native operation='+self.stage+' exception_kind='+gate.exception_kind(error)
+                        +' refusal_code='+transition.refusal_details(error)['refusal_code'],flush=True)
+                    error.native_reported=True
+            except BaseException:pass
+            raise
+        finally:
+            primary=sys.exc_info()[1];cleanup_failure=None
+            for manager in self.managers:
+                try:manager.close()
+                except BaseException as cleanup:
+                    if primary is not None:primary.cleanup_failures=(*getattr(primary,'cleanup_failures',()),cleanup)
+                    elif cleanup_failure is None:cleanup_failure=cleanup
+                    else:cleanup_failure.cleanup_failures=(*getattr(cleanup_failure,'cleanup_failures',()),cleanup)
+            # No account reversal or unbound account deletion.
+            if getattr(self,'account_lock',None) is not None:
+                try:os.close(self.account_lock)
+                except BaseException as cleanup:
+                    if primary is not None:primary.cleanup_failures=(*getattr(primary,'cleanup_failures',()),cleanup)
+                    elif cleanup_failure is None:cleanup_failure=cleanup
+                self.account_lock=None
+            if primary is None and cleanup_failure is None:native_step('cleanup',self.closure.close)
+            if primary is None and cleanup_failure is not None:
+                cleanup_failure.preserve_resources=True
+                raise cleanup_failure
+
+
 class Continuity:
-    def __init__(self): self.phases=[]; self.diagnostics=gate.MaintenanceDiagnostics()
+    def __init__(self):
+        self.phases=[];self.diagnostics=gate.MaintenanceDiagnostics();self.native_complete=False
+
+    def finish(self,**context):
+        require(self.phases==['OPEN','CLOSED','TALLIED','PUBLISHED'] and not self.native_complete,'LIFECYCLE')
+        fixture=native_step('fixture_setup',lambda:NativeIdentityFixture(context))
+        native_step('complete',fixture.run)
+        self.native_complete=True
 
     def __call__(self,phase,**c):
         require(phase in {'OPEN','CLOSED','TALLIED','PUBLISHED'},'CONFIG')
@@ -464,7 +899,7 @@ def main():
         continuity=Continuity()
         gate.guarded.run(args.node,args.signer,resource,election_journey=lambda **context:
             gate.election(args.node,args.signer,state,maintenance=continuity,validation_assets=assets(args.node),**context))
-        require(continuity.phases==['OPEN','CLOSED','TALLIED','PUBLISHED'],'LIFECYCLE')
+        require(continuity.phases==['OPEN','CLOSED','TALLIED','PUBLISHED'] and continuity.native_complete,'LIFECYCLE')
         print('PASS guarded_release checkpoint=complete',flush=True); return 0
     except BaseException as error:
         if continuity is not None: continuity.diagnostics.report(error)

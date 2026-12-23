@@ -504,3 +504,86 @@ No actual VM credentials, custody, database or account was used. Test setup
 ownership/public-fixture errors were corrected before the successful run; they
 were not additional VMware defects. Existing production source permissions were
 not relaxed, dependency locks were not changed and no changes were pushed.
+
+## Enrolled deployments: bounded Voting UID remediation (unpublished extension)
+
+This section supersedes standalone lifecycle examples **after enrollment**. It is
+not guest authorization. Preserve the original installation; do not invoke an
+archived standalone controller to work around a managed refusal.
+
+After independent code/release/guest approval, use the document52 `transition`
+wrapper and its externally approved bootstrap/tool digests:
+
+- `transition start-containers`: database-only startup of the selected retained
+  resources. It requires current approval, no pending identity transaction, a
+  stopped owned pair and quiescent applications. It does not authorize apps or
+  certify PostgreSQL crash recovery. Unknown startup outcomes are retained.
+- `transition run`: requires both live verified databases and disjoint mapped
+  runtime identities before launching applications or relays.
+- `transition stop-containers`: retains the selected controller's confirmations
+  and resource checks, without requiring successful application isolation. Thus
+  a successful DB start followed by a refused run still has a managed stop path.
+  Existing partial-start state checks are unchanged: report a refusal, preserve
+  both resources and independently review, never recreate or broadly kill.
+
+Both lifecycle children inherit the same generation gate. The parent holds no
+controller.lock while the child acquires it. Normal stop is unavailable during an
+identity barrier; the identity procedure requires databases stopped before arming.
+If an external actor starts databases during that interval, halt for independent
+recovery review. There is no emergency standalone or stale-approval bypass.
+
+### Identity ceremony (separate authorization for every step)
+
+1. Verify backups and isolated restore viability; cold checksums alone are not a
+   restore test or protection against losing the same physical disk.
+2. Verify clean historical and corrected source exports, executable paths and
+   all independent manifests. Enroll-stale/BOOT using document52, while stopped.
+3. Independently choose a candidate UID, then prepare a root-owned mode0600
+   review JSON outside the generation store. Do not select an arbitrary large
+   number, manually edit the runtime contract or reuse the inactive example.
+4. Start `transition identity --new-uid APPROVED_UID --identity-review REVIEW_FILE`.
+   Review and authorize IDENTITY_BEGIN. The coordinator persists a barrier and
+   waits with both locks held. Record the transaction ID from the public request.
+5. Only after that durable acknowledgement, use a separately approved operator
+   console and the reviewed installed account tool for the exact UID-only change
+   of evote_voting. No group, shell, home, membership, ownership or account reset
+   is allowed. The coordinator never executes the account tool.
+6. Return to the held console. It independently verifies the result. Review and
+   authorize IDENTITY_COMMIT; do not override any refusal. Plan bytes and custody
+   ciphertext are copied exactly, without decryption or rewrapping.
+7. Only then separately authorize source prepare/activate, database recovery,
+   live identity verification, application launch and retained election resume.
+
+The review JSON has exactly `ack`, `mounts`, `procedure`, `scope`. `ack` must equal
+`REVIEWED dedicated Ubuntu host; complete mount/resource inventory; no unmanaged Voting resources`.
+`mounts` is SHA256 of exact current /proc/self/mountinfo bytes. `procedure` is
+SHA256 of canonical JSON `{version:1,binary:SHA256(usermod bytes),argv:["/usr/sbin/usermod","--uid","DECIMAL_APPROVED_UID","evote_voting"]}`.
+The scope array, in order, is `["local-nss","all-visible-filesystem-metadata-acls","proc-identities","systemd-cron","no-opaque-account-resources"]`.
+These are review inputs, not an automatically generated approval.
+
+Supported inventory is dedicated Ubuntu, files/systemd NSS, visible supported
+local mounts, ownership/ACL metadata, process identities/mappings and systemd/cron
+account references. /proc ownership is assessed through process observations.
+Opaque UID references, unmanaged resources, additional NSS backends, inaccessible
+metadata, changing mounts/resources and exhausted scan budgets refuse. A digest
+of an incomplete inventory is not completeness evidence. An independent host
+review must establish that no unsupported resource category is present.
+
+No application-file transfer is supported. Existing old-UID objects are permitted
+only within verified pinned PostgreSQL storage/image domains; never chown them.
+The candidate must have no filesystem owner/ACL references. Home, mail, user cron
+and linger state must be absent. Native usermod can change home-file ownership;
+this is why a present home is a refusal, not an automatic repair opportunity.
+
+Stopped userns-remapped containers do not supply a live map in this version and
+identity authorization refuses them. The DB-only startup path remains available
+with valid ordinary approval for separately authorized observation/recovery.
+No assumption is made from PG_VERSION ownership, image metadata or old snapshots.
+
+UID-indexed lastlog/faillog files and Voting faillock state are unsupported in
+this bounded version: their presence refuses before the operator step. Do not
+remove, truncate or relocate them to satisfy the check. Review a separate
+resource-preserving extension if present; this implementation does not claim
+that every Ubuntu installation is eligible for UID remediation.
+Nonempty passwd ACLs, active/persisted nscd passwd caches and a Voting
+AccountsService record are likewise unsupported. Do not remove them to pass.

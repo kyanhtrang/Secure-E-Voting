@@ -457,9 +457,14 @@ def test_original_bom_plan_is_enrolled_byte_exact(lab):
 
 
 @linux
-def test_actual_launch_selection_and_start_are_inside_shared_gate(lab):
+def test_actual_launch_selection_and_start_are_inside_shared_gate(lab,monkeypatch):
     import select
     m=lab['manager']; old=enrolled(lab); read_fd,write_fd=os.pipe()
+    # This existing test proves selection/lock lifetime, not Docker/guest
+    # isolation. Those new admission checks have separate positive/negative
+    # coverage; retain real source, file, process and inherited-gate behavior.
+    monkeypatch.setattr(m,'boundary',lambda *a,**k:{'synthetic':'lock fixture'})
+    monkeypatch.setattr(t,'runtime_isolation',lambda *a,**k:None)
     child=os.fork()
     if child == 0:
         try:
