@@ -542,6 +542,130 @@ def systemd_identity_snapshot(old_uid,new_uid):
     return digest(canonical(dict(version=version,paths=paths,units=sorted(observations,key=lambda v:v['Id']))))
 
 
+
+def systemd_link_fingerprint(path):
+    value=path.lstat()
+    require(stat.S_ISLNK(value.st_mode) and value.st_uid==0 and value.st_nlink==1,'OWNERSHIP')
+    parent=directory(path.parent)
+    try:
+        info=os.fstat(parent)
+        target=os.readlink(path)
+        require(len(target)<=4096,'IDENTITY')
+        after=path.lstat()
+        fields=('st_dev','st_ino','st_uid','st_gid','st_mode','st_nlink','st_mtime_ns','st_ctime_ns')
+        require(all(getattr(value,k)==getattr(after,k) for k in fields),'IDENTITY')
+        return dict(path=str(path),target=target,link=[getattr(value,k) for k in fields],
+            parent=[info.st_dev,info.st_ino,info.st_uid,info.st_gid,info.st_mode])
+    finally:os.close(parent)
+
+
+def systemd_absence(path,seen=(),*,allowed_units=None):
+    """Descriptor-validated absence chain; permission/loop errors are not absence."""
+    path=Path(os.path.normpath(str(path)))
+    require(path.is_absolute() and len(seen)<16 and str(path) not in seen,'IDENTITY')
+    current=Path('/')
+    for position,part in enumerate(path.parts[1:]):
+        current=current/part
+        try:value=current.lstat()
+        except FileNotFoundError:
+            fd=directory(current.parent)
+            try:
+                parent=os.fstat(fd)
+                return dict(missing=str(current),tail=list(path.parts[position+2:]),
+                    parent=[parent.st_dev,parent.st_ino,parent.st_uid,parent.st_gid,parent.st_mode,
+                        parent.st_mtime_ns,parent.st_ctime_ns])
+            finally:os.close(fd)
+        if stat.S_ISLNK(value.st_mode):
+            link=systemd_link_fingerprint(current)
+            target=Path(link['target'])
+            target=target if target.is_absolute() else current.parent/target
+            if current.suffix in {'.service','.socket','.target','.timer','.path','.mount','.automount','.swap','.slice','.device'}:
+                require(allowed_units is not None and current.name in allowed_units and target.name in allowed_units,'IDENTITY')
+                require(any(Path(os.path.normpath(str(target))).is_relative_to(Path(root)) for root in SYSTEMD_ROOTS),'ENVIRONMENT')
+            result=systemd_absence(target.joinpath(*path.parts[position+2:]),(*seen,str(path)),allowed_units=allowed_units)
+            require(systemd_link_fingerprint(current)==link,'IDENTITY')
+            return dict(link=link,absence=result)
+        if current!=path:require(stat.S_ISDIR(value.st_mode),'IDENTITY')
+    require(False,'IDENTITY')  # Existing alternative, mask or fragment: not absence.
+
+
+def systemd_manager_resolution():
+    """Non-loading manager observations: never LoadUnit/show a missing unit."""
+    def command(*args):
+        result=subprocess.run(['/usr/bin/systemctl','--system','--no-pager',*args],
+            capture_output=True,timeout=5,env={'PATH':'/usr/bin:/bin','HOME':'/nonexistent','LANG':'C.UTF-8'})
+        require(result.returncode==0 and len(result.stdout)<=LIMIT,'IDENTITY')
+        return result.stdout
+    version=command('show','--property=Version','--value').decode().strip()
+    require(re.match(r'255(?:[ .-]|$)',version) is not None,'ENVIRONMENT')
+    paths=command('show','--property=UnitPath','--value').decode().strip().split()
+    require(0<len(paths)<=64 and all(p in SYSTEMD_ROOTS and '/user' not in p and '/xdg/' not in p for p in paths),'ENVIRONMENT')
+    units=strict_json(command('list-units','--all','--output=json'))
+    raw_jobs=command('list-jobs','--no-legend','--plain').decode('utf-8',errors='strict')
+    jobs=[]
+    for line in raw_jobs.splitlines():
+        fields=line.split()
+        require(len(fields)==4 and fields[0].isdecimal()
+            and re.fullmatch(r'[A-Za-z0-9_@.\\\\:~-]+',fields[1]) is not None
+            and all(re.fullmatch(r'[a-z-]+',v) is not None for v in fields[2:]),'IDENTITY')
+        jobs.append(dict(id=int(fields[0]),unit=fields[1],type=fields[2],state=fields[3]))
+    require(type(units) is list and len(units)<=4096 and type(jobs) is list and len(jobs)<=4096,'IDENTITY')
+    return dict(version=version,paths=paths,units=units,jobs=jobs)
+
+
+def systemd_inactive_link(path):
+    """Prove present non-resolution, not permanent irrelevance or executable identity."""
+    path=Path(path)
+    require(path.suffix in {'.service','.socket','.target','.timer','.path','.mount','.automount','.swap','.slice','.device'}
+        and any(path.is_relative_to(Path(root)) for root in SYSTEMD_ROOTS
+            if '/user' not in root and '/xdg/' not in root),'ENVIRONMENT')
+    link=systemd_link_fingerprint(path)
+    target=Path(link['target']);target=target if target.is_absolute() else path.parent/target
+    target=Path(os.path.normpath(str(target)))
+    require(any(target.is_relative_to(Path(root)) for root in SYSTEMD_ROOTS),'ENVIRONMENT')
+    names={path.name,target.name}
+    for name in tuple(names):
+        if '@' in name:
+            stem,suffix=name.rsplit('.',1);names.add(stem.partition('@')[0]+'@.'+suffix)
+    require(all(re.fullmatch(r'[A-Za-z0-9_@.\\:~-]+',n) is not None for n in names),'IDENTITY')
+    manager=systemd_manager_resolution()
+    def states(snapshot):
+        result=[]
+        for item in snapshot['units']:
+            require(type(item) is dict and type(item.get('unit')) is str,'IDENTITY')
+            if item['unit'] not in names:continue
+            require(item.get('load')=='not-found' and item.get('active')=='inactive'
+                and item.get('sub')=='dead' and not item.get('following')
+                and item.get('job') in {None,'',0,'0'},'LIFECYCLE')
+            result.append(item)
+        for job in snapshot['jobs']:
+            require(type(job) is dict and type(job.get('unit')) is str,'IDENTITY')
+            require(job['unit'] not in names,'LIFECYCLE')
+        return sorted(result,key=lambda v:v['unit'])
+    observed=states(manager)
+    candidates={str(path),str(target)}
+    candidates.update(str(Path(root)/name) for root in manager['paths'] for name in names)
+    require(len(candidates)<=260,'IDENTITY')
+    missing={name:systemd_absence(Path(name),allowed_units=names) for name in sorted(candidates)}
+    second=systemd_manager_resolution()
+    require(second['version']==manager['version'] and second['paths']==manager['paths']
+        and states(second)==observed,'IDENTITY')
+    require({name:systemd_absence(Path(name),allowed_units=names) for name in sorted(candidates)}==missing
+        and systemd_link_fingerprint(path)==link,'IDENTITY')
+    return dict(classification='inactive-unresolvable',link=link,search=manager['paths'],
+        version=manager['version'],states=observed,absence=missing)
+
+
+def systemd_unit_link(path):
+    """Shared collector path; no fabricated fragment is returned for absent units."""
+    try:target=path.resolve(strict=True)
+    except FileNotFoundError:return None,None,systemd_inactive_link(path)
+    # ELOOP, permission failures and other errors deliberately propagate.
+    if target==Path('/dev/null'):return None,None,None
+    raw=read(target,1000000)
+    systemd_alias_identity(raw,systemd_unit_name(path),systemd_unit_name(target))
+    return raw,systemd_unit_name(target),None
+
 def identity_evidence(runtime,boundary,new_uid,old_uid,review_path,store):
     """Conservative dedicated-host profile; unknown categories fail closed.
 
@@ -616,7 +740,7 @@ def identity_evidence(runtime,boundary,new_uid,old_uid,review_path,store):
     nss={name:digest(read(Path('/etc')/name,1000000)) for name in ('group','gshadow','shadow','subuid','subgid','nsswitch.conf')}
     domains=[Path(d) for d in domains]; require(all(d.is_absolute() and not d.is_symlink() for d in domains),'OWNERSHIP')
     systemd=systemd_identity_snapshot(old_uid,new_uid)
-    metadata={'@systemd':systemd}; unit_records=[]; system_units=set(); non_system_units=set(); deadline=time.monotonic()+300; count=0
+    metadata={'@systemd':systemd}; unit_records=[]; system_units=set(); non_system_units=set(); absent_links={}; deadline=time.monotonic()+300; count=0
     control={Path(store),Path(runtime['registry_directory'])}
     ignored={Path('/etc/passwd'),Path('/etc/passwd-'),Path('/etc/.pwd.lock')}
     def error(_):raise ReviewRefused('OWNERSHIP')
@@ -652,12 +776,12 @@ def identity_evidence(runtime,boundary,new_uid,old_uid,review_path,store):
             cron=path==Path('/etc/crontab') or any(path.is_relative_to(Path(d)) for d in (
                 '/etc/cron.d','/etc/cron.hourly','/etc/cron.daily','/etc/cron.weekly','/etc/cron.monthly','/var/spool/cron'))
             if unit and stat.S_ISLNK(before.st_mode):
-                target=path.resolve(strict=True)
-                if target!=Path('/dev/null'):
-                    # Alias/custom fragments must have visible, protected bytes.
-                    raw=read(target,1000000)
-                    systemd_alias_identity(raw,systemd_unit_name(path),systemd_unit_name(target))
-                    unit_records.append((systemd_unit_name(path),raw,systemd_unit_name(target)))
+                raw,origin,absence=systemd_unit_link(path)
+                if absence is not None:
+                    absent_links[str(path)]=absence
+                    metadata[str(path)].append(digest(canonical(absence)))
+                elif raw is not None:
+                    unit_records.append((systemd_unit_name(path),raw,origin))
                     metadata[str(path)].append(digest(raw))
             elif stat.S_ISREG(before.st_mode) and (unit or cron):
                 raw=bounded_bytes(path,1000000)
@@ -667,6 +791,7 @@ def identity_evidence(runtime,boundary,new_uid,old_uid,review_path,store):
                     require('evote_voting' not in text and re.search(r'(?m)^\\s*(?:User|UID)\\s*=\\s*'+str(old_uid)+r'\\s*$',text) is None,'OWNERSHIP')
                 if str(path) in metadata:metadata[str(path)].append(digest(raw))
     metadata['@systemd-activation']=systemd_check_units(unit_records,old_uid,new_uid,system_units=system_units-non_system_units)
+    require(all(systemd_inactive_link(Path(path))==proof for path,proof in absent_links.items()),'IDENTITY')
     require(systemd_identity_snapshot(old_uid,new_uid)==systemd,'IDENTITY')
     require(bounded_bytes('/proc/self/mountinfo',1000000)==mounts,'IDENTITY')
     require(identity_accounts(runtime)[0]==accounts,'IDENTITY')

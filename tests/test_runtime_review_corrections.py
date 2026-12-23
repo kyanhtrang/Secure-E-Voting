@@ -1048,7 +1048,7 @@ def test_actual_collector_unrelated_user_cannot_hide_resource_conflict(lab,monke
 
 def installed_systemd_aggregate():
     import time
-    records=[];system=set();other=set();visited=set();deadline=time.monotonic()+30
+    records=[];system=set();other=set();visited=set();missing=[];deadline=time.monotonic()+30
     suffixes={'.service','.socket','.timer','.path','.target','.mount','.automount','.slice','.swap','.scope','.device','.conf'}
     for folder in t.SYSTEMD_ROOTS:
         base=Path(folder)
@@ -1065,14 +1065,15 @@ def installed_systemd_aggregate():
                 assert len(records)<4096
                 origin=t.systemd_unit_name(path)
                 if path.is_symlink():
-                    target=path.resolve(strict=True)
-                    if target==Path('/dev/null'):continue
-                    raw=t.read(target,1000000);origin=t.systemd_unit_name(target)
-                    t.systemd_alias_identity(raw,t.systemd_unit_name(path),origin)
+                    raw,origin,absence=t.systemd_unit_link(path)
+                    if raw is None:
+                        if absence is not None:missing.append((path,absence))
+                        continue
                 else:raw=t.bounded_bytes(path,1000000)
                 unit=t.systemd_unit_name(path);records.append((unit,raw,origin))
                 (system if '/user' not in folder and '/xdg/' not in folder else other).add(unit)
     assert records
+    assert all(t.systemd_inactive_link(path)==proof for path,proof in missing)
     return records,system-other
 
 
@@ -1113,3 +1114,109 @@ def test_default_instance_never_hides_conflicting_explicit_alias():
     raw=b'[Service]\nUser=%i\n[Install]\nDefaultInstance=1000\n'
     with pytest.raises(ReviewRefused):
         t.systemd_check_units([('user@999.service',raw,'user@.service')],999,30050)
+
+
+@pytest.fixture
+def dangling_systemd_lab(monkeypatch):
+    import tempfile
+    root=Path(tempfile.mkdtemp(prefix='evote-dangling-',dir='/var/lib'));root.chmod(0o700)
+    search=root/'units';search.mkdir(mode=0o755)
+    wants=search/'multi-user.target.wants';wants.mkdir(mode=0o755)
+    link=wants/'optional.service';link.symlink_to(search/'optional.service')
+    manager=dict(version='255.4',paths=[str(search)],units=[],jobs=[])
+    monkeypatch.setattr(t,'SYSTEMD_ROOTS',(str(search),))
+    monkeypatch.setattr(t,'systemd_manager_resolution',lambda:deepcopy(manager))
+    try:yield root,search,link,manager
+    finally:
+        import shutil
+        shutil.rmtree(root)  # Exclusively created disposable fixture.
+
+
+@linux
+def test_stable_dangling_activation_is_evidenced_not_fabricated(dangling_systemd_lab):
+    root,search,link,manager=dangling_systemd_lab
+    raw,origin,proof=t.systemd_unit_link(link)
+    assert raw is origin is None
+    assert proof['classification']=='inactive-unresolvable' and proof['absence']
+    assert t.systemd_inactive_link(link)==proof
+
+
+@linux
+@pytest.mark.parametrize('failure',['active','loaded','alias','job','alternate','template','loop','owner','permission','appearance'])
+def test_dangling_link_conflict_unknown_and_races_refuse(dangling_systemd_lab,monkeypatch,failure):
+    root,search,link,manager=dangling_systemd_lab
+    state=dict(unit='optional.service',load='not-found',active='inactive',sub='dead')
+    if failure in {'active','loaded','alias'}:
+        if failure=='active':state.update(active='active',sub='running')
+        elif failure=='loaded':state['load']='loaded'
+        else:state['following']='other.service'
+        manager['units']=[state]
+    elif failure=='job':manager['jobs']=[{'unit':'optional.service'}]
+    elif failure=='alternate':
+        alternate=root/'alternate';alternate.mkdir();(alternate/'optional.service').write_bytes(b'[Service]\nUser=999\n')
+        manager['paths'].insert(0,str(alternate))
+    elif failure=='template':
+        link.unlink();link=search/'instance@999.service';link.symlink_to(search/'missing@999.service')
+        (search/'instance@.service').write_bytes(b'[Service]\nUser=%i\n')
+    elif failure=='loop':
+        (search/'optional.service').symlink_to(link)
+    elif failure=='owner':os.lchown(link,62098,62098)
+    elif failure=='permission':
+        original=t.systemd_absence
+        def denied(path,*a,**k):raise PermissionError('PRIVATE_CANARY')
+        monkeypatch.setattr(t,'systemd_absence',denied)
+    else:
+        calls=[0]
+        def observation():
+            calls[0]+=1
+            if calls[0]==2:(search/'optional.service').write_bytes(b'[Service]\nUser=999\n')
+            return deepcopy(manager)
+        monkeypatch.setattr(t,'systemd_manager_resolution',observation)
+    with pytest.raises((ReviewRefused,OSError,RuntimeError)):
+        t.systemd_unit_link(link)
+
+
+@linux
+def test_dangling_ambiguity_never_treats_manager_failure_as_absence(dangling_systemd_lab,monkeypatch):
+    _,_,link,_=dangling_systemd_lab
+    monkeypatch.setattr(t,'systemd_manager_resolution',Mock(side_effect=ReviewRefused('IDENTITY')))
+    with pytest.raises(ReviewRefused):t.systemd_unit_link(link)
+
+
+@linux
+@pytest.mark.parametrize('appears',[False,True])
+def test_actual_identity_collector_binds_and_rechecks_absent_unit(lab,monkeypatch,appears):
+    test_identity_resource_collector_fail_closed(lab,monkeypatch,'none')
+    audit=lab['root']/'audit';wants=audit/'multi-user.target.wants';wants.mkdir()
+    link=wants/'optional.service';link.symlink_to(audit/'optional.service')
+    monkeypatch.setattr(t,'SYSTEMD_ROOTS',(str(audit),))
+    calls=[0]
+    def manager():
+        calls[0]+=1
+        if appears and calls[0]==3:(audit/'optional.service').write_bytes(b'[Service]\nUser=999\n')
+        return dict(version='255.4',paths=[str(audit)],units=[],jobs=[])
+    monkeypatch.setattr(t,'systemd_manager_resolution',manager)
+    monkeypatch.setattr(t.os,'walk',lambda *a,**k:iter([(str(wants),[],[link.name])]))
+    runtime=json.loads(lab['runtime_path'].read_bytes());old=runtime['accounts']['voting'][0]
+    invoke=lambda:t.identity_evidence(runtime,{},30050,old,lab['root']/'inputs/review.json',lab['manager'].root)
+    if appears:
+        with pytest.raises(ReviewRefused):invoke()
+    else:
+        assert invoke()['filesystem']
+        assert calls[0]==4  # Initial two observations and final two observations.
+
+
+@pytest.mark.parametrize('job_text,refused',[(b'',False),(b'42 optional.service start waiting\n',False),
+    (b'No jobs running.\n',True),(b'PRIVATE_CANARY invalid\n',True)])
+def test_nonloading_job_listing_format_is_strict(monkeypatch,job_text,refused):
+    from types import SimpleNamespace as NS
+    values=iter([b'255.4',b'/etc/systemd/system\n',b'[]',job_text])
+    def command(argv,**kw):
+        if argv[-1]=='--plain':assert '--no-legend' in argv
+        return NS(returncode=0,stdout=next(values))
+    monkeypatch.setattr(t.subprocess,'run',command)
+    if refused:
+        with pytest.raises(ReviewRefused):t.systemd_manager_resolution()
+    else:
+        value=t.systemd_manager_resolution()
+        assert len(value['jobs'])==(0 if not job_text else 1)

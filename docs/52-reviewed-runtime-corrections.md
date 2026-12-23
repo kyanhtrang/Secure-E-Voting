@@ -630,3 +630,27 @@ search-root set, enabled aliases, runtime/generated units and drop-ins, and
 validates the aggregate relationship graph. Per-file compatibility results do
 not replace this check. The regression is in the existing mandatory zero-skip
 Linux test inventory; no new workflow or optional admission bypass is added.
+
+## Unresolved systemd activation links (unpublished correction)
+
+Production and aggregate collection share the same link classifier. A dangling
+system-manager unit link is not a fragment and does not create an empty/fake unit
+record. It is admissible only when protected root-owned link chains lead to
+descriptor-validated absence, all manager search-path and template/alias fallback
+candidates are absent, the manager has no loaded/active/followed unit or pending
+job that can supply that name, and repeated observations agree.
+
+Manager observation uses non-loading list-units/list-jobs and manager UnitPath,
+not show/LoadUnit on absent names. This avoids creating not-found cache entries
+as a side effect of evidence collection. Both link/absence proofs are rechecked
+at the end of collection and hashed into the existing filesystem evidence.
+Currently active targets can own stale .wants links: the missing dependency
+itself must remain unresolvable and inactive. Existing alternate fragments,
+masks, templates, pending jobs, loops, ownership errors, unreadable paths and
+concurrent appearance refuse. User-manager/drop-in uncertainty is not treated
+as inactive system-manager absence. No namespace or ownership check is relaxed.
+
+This is a cooperative, race-aware present-state proof, not a guarantee that
+trusted root cannot install or create a unit after the authorization boundary.
+The full pre/post transaction inventory and ordinary guest/lifecycle checks
+remain required. Missing/ambiguous manager evidence remains a refusal.
