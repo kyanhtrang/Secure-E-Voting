@@ -1241,6 +1241,13 @@ def test_actual_admin_refresh_and_logout_wiring(mode,monkeypatch,capsys):
     digest=hashlib.scrypt(password.encode(),salt=salt,n=2**14,r=8,p=1,dklen=32)
     auth=lambda:AdminAuthentication(store,store.actor,username,salt,digest)
     statuses=[];calls=[0];voter_refresh=[];tally_refresh=[]
+    lifecycle_capability=object();maintenance_calls=[]
+    def maintenance(phase,**values):
+        if mode!='baseline':
+            assert values['lifecycle_bootstrap'] is lifecycle_capability
+        else:
+            assert 'lifecycle_bootstrap' not in values  # Preserve the pinned historical contract.
+        maintenance_calls.append(phase)
     with http_service(create_admin_app(SimpleNamespace(auth=auth()))) as origin:
         def login():return guard.http(origin,'/api/v1/admin/auth/login',200,method='POST',data={'username':username,'password':password})['access_token']
         token,pub=login(),login()
@@ -1254,8 +1261,8 @@ def test_actual_admin_refresh_and_logout_wiring(mode,monkeypatch,capsys):
             try:r=guard.http(*a,**k);statuses.append(a[2]);return r
             except AssertionError as e:statuses.append(e.http_status);raise
         def tally(*a,**k):tally_refresh.append(a[1]);return {'access_token':'synthetic-tally-refreshed'}
-        scope=dict(guard=SimpleNamespace(http=request),journey=SimpleNamespace(tally_http=tally),final_operation=gate.final_operation,require=gate.require,admin_origin=origin,token=token,publication=SimpleNamespace(token=pub),payload={'verifiers':{'admin':{'username':username},'tally':{'username':'synthetic'}}},admin_password=password,tally_password=password,tally_token='old',tally_origin=origin,authenticated=[(origin,'old',None,username,password)],maintenance=lambda *a,**k:None,phase='OPEN')
-        scope.update({n:None for n in ('plan','custody_setup','apps','closure','directory','setup','factories','transport','evidence','mirror')});scope['context']={'passwords':{}}
+        scope=dict(guard=SimpleNamespace(http=request),journey=SimpleNamespace(tally_http=tally),final_operation=gate.final_operation,require=gate.require,admin_origin=origin,token=token,publication=SimpleNamespace(token=pub),payload={'verifiers':{'admin':{'username':username},'tally':{'username':'synthetic'}}},admin_password=password,tally_password=password,tally_token='old',tally_origin=origin,authenticated=[(origin,'old',None,username,password)],maintenance=maintenance,phase='OPEN')
+        scope.update({n:None for n in ('plan','custody_setup','apps','closure','directory','setup','factories','transport','evidence','mirror')});scope['context']={'passwords':{},'lifecycle_bootstrap':lifecycle_capability}
         refresh=[n for n in retain.body if not isinstance(n,ast.Nonlocal)]
         if mode in ('partial','duplicate'):
             with pytest.raises(RuntimeError if mode=='partial' else ReviewRefused):execute(refresh,scope)
@@ -1272,6 +1279,8 @@ def test_actual_admin_refresh_and_logout_wiring(mode,monkeypatch,capsys):
                 assert statuses==[204,401,401]
             else:
                 execute([loop],scope);assert statuses==[204,401,204,401]
+    assert maintenance_calls==([] if mode=='default' else ['OPEN'] if mode in ('partial','duplicate')
+        else ['OPEN','CLOSED','TALLIED','PUBLISHED'])
     assert 'SECRET_CANARY' not in capsys.readouterr().out
 
 
