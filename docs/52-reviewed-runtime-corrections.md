@@ -594,6 +594,10 @@ source order within the corresponding production function; they reveal no unit,
 identity or configuration value. Unknown or injected identifiers become unknown.
 The first localization iteration preserves predicate evaluation and refusal
 policy. An unsupported semantic class is not accepted merely by labeling it.
+The manager's unit-operand guard accepts the existing systemd character grammar
+without excluding leading hyphens. Root mount names are valid; the actual show
+invocation retains '--' before unit operands, including adversarial option-like
+names. Length, character, shape, identity and configuration checks remain.
 
 The internal production `identity_admission_feedback` function invokes the actual
 manager snapshot, process observer, link validator and whole installed-unit

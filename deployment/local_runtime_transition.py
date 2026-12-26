@@ -518,7 +518,9 @@ def systemd_identity_snapshot(old_uid,new_uid):
     for row in rows:
         _systemd_require(type(row) is dict and type(row.get('unit')) is str,'IDENTITY',identifier='systemd_manager_07')
         name=row['unit']
-        _systemd_require(len(name)<=255 and not name.startswith('-')
+        # Leading '-' is valid unit syntax (including the root mount). The show
+        # command below separates every unit operand from options with '--'.
+        _systemd_require(len(name)<=255
             and re.fullmatch(r'[A-Za-z0-9_@.\\:~-]+',name) is not None,'IDENTITY',identifier='systemd_manager_08')
         names.append(name)
     _systemd_require(len(set(names))==len(names),'IDENTITY',identifier='systemd_manager_09')

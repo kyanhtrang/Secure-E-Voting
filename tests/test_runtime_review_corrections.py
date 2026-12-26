@@ -1373,6 +1373,33 @@ def test_feedback_reports_innermost_production_predicate(dangling_systemd_lab,mo
     assert any(v['stage']=='aggregate' and v['reason'].startswith('systemd_namespace_') for v in result['refusals'])
 
 
+@pytest.mark.parametrize('name',['-.mount','-operand.service'])
+def test_manager_leading_hyphen_is_a_separated_operand(monkeypatch,name):
+    from types import SimpleNamespace as NS
+    original=Path.exists
+    monkeypatch.setattr(Path,'exists',lambda p:False if str(p)=='/run/user/0/systemd' else original(p))
+    def command(argv,**kwargs):
+        if '--property=Version' in argv:raw=b'255.4'
+        elif '--property=UnitPath' in argv:raw=b'/usr/lib/systemd/system'
+        elif 'list-units' in argv:raw=json.dumps([dict(unit=name)]).encode()
+        else:
+            assert argv[-2:]==['--',name]
+            raw=('Id='+name+'\nLoadState=loaded\nFragmentPath=\nDropInPaths=\n').encode()
+        return NS(returncode=0,stdout=raw)
+    monkeypatch.setattr(t.subprocess,'run',command)
+    assert t.systemd_identity_snapshot(999,30050)
+
+
+@pytest.mark.parametrize('name',['','bad\n.service','bad .service','x'*256])
+def test_manager_invalid_name_still_refuses(monkeypatch,name):
+    from types import SimpleNamespace as NS
+    original=Path.exists
+    monkeypatch.setattr(Path,'exists',lambda p:False if str(p)=='/run/user/0/systemd' else original(p))
+    values=iter([b'255.4',b'/usr/lib/systemd/system',json.dumps([dict(unit=name)]).encode()])
+    monkeypatch.setattr(t.subprocess,'run',lambda *a,**k:NS(returncode=0,stdout=next(values)))
+    with pytest.raises(ReviewRefused):t.systemd_identity_snapshot(999,30050)
+
+
 def systemd_diagnostic_payload():
     import yaml,ast
     value=yaml.safe_load((Path(t.__file__).parents[1]/'.github/workflows/guarded-full-election-e2e.yml').read_text())
