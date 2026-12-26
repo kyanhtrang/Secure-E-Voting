@@ -1259,5 +1259,16 @@ def test_diagnostic_field_filters_and_output_bound(capsys):
     for i in range(100):scope['emit']('test',value='bounded')
     scope['emit']('summary',release_acceptance=False)
     lines=capsys.readouterr().out.splitlines()
-    assert len(lines)==80 and 'SECRET_CANARY' not in '\n'.join(lines)
+    assert len(lines)==101 and 'SECRET_CANARY' not in '\n'.join(lines)
     assert json.loads(lines[-1].split(' ',1)[1])['release_acceptance'] is False
+
+
+def test_extended_diagnostic_predicate_checklist_and_bounds():
+    _,job,code=systemd_diagnostic_payload()
+    for predicate in ('static_user','static_group','current','supplementary_gid_classes','future_range',
+        'NoNewPrivileges','PermissionsStartOnly','RootImage','CapabilityBoundingSet','file_capabilities',
+        'acl_overlap','fragment-evidence','activation-evidence','repeat-consistency','identity_stable'):
+        assert predicate in code
+    assert 'emitted[0]>=159' in code and job['timeout-minutes']==5
+    assert "post_election_state='not-observed'" in code
+    assert "'start'" not in [line.strip() for line in code.splitlines() if 'subprocess.run' in line]

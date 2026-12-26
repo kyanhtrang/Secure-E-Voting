@@ -41,7 +41,7 @@ jobs:
               return 'static-name' if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*',value) else 'unresolved'
           emitted=[0]
           def emit(event,**values):
-              if emitted[0]>=79 and event!='summary':return
+              if emitted[0]>=159 and event!='summary':return
               emitted[0]+=1
               # Only callers below construct fixed fields and preclassified values.
               print('SYSTEMD_DIAGNOSTIC '+json.dumps(dict(event=event,**values),sort_keys=True),flush=True)
@@ -84,7 +84,7 @@ jobs:
                   trace=trace.tb_next
               return result,reason,line
           emit('mode',classification='DIAGNOSTIC_ONLY_NOT_RELEASE_ACCEPTANCE',observation='baseline-runner',
-               preceding_election_reproduced=False,max_records=4096,max_output_records=80,budget_seconds=150)
+               preceding_election_reproduced=False,max_records=4096,max_output_records=160,budget_seconds=150)
           for key in ('ImageOS','ImageVersion'):
               value=os.environ.get(key,'unknown')
               emit('runner',field=key,value=value if re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',value) else 'unknown')
@@ -186,9 +186,158 @@ jobs:
               emit('aggregate',result='no-refusal-observed',release_acceptance=False)
           except BaseException as error:
               code,reason,line=error_kind(error);emit('aggregate',result='refused',code=code,reason=reason,line=line,release_acceptance=False)
+          # Predicate checklist: identity/fallback/allocation/groups; namespace/privilege;
+          # executable/path/ACL; fragment/dropins/resolution; repeat consistency.
+          import pwd,grp,shlex,struct
+          def overlap(number,group=False):
+              if group:
+                  configured=[]
+                  for role in ('voting','admin','tally','publisher','board','ra_a','ra_b','web_admin','web_a','web_b','relay_ra','relay_voting'):
+                      try:configured.append(pwd.getpwnam('evote_'+role).pw_gid)
+                      except KeyError:pass
+                  return 'unknown-unconfigured' if not configured else ('conflicting' if number in configured else 'nonconflicting')
+              return 'old-uid' if number==999 else ('fixture-pool' if 30000<=number<30256 else 'other')
+          def file_evidence(path,hash_bytes=False):
+              try:
+                  p=Path(path);before=p.lstat()
+                  if p.is_symlink():return {'state':'unsupported-symlink'}
+                  result=dict(state='observed',owner_root=before.st_uid==0,uid_overlap=overlap(before.st_uid),
+                      gid_overlap=overlap(before.st_gid,True),permissions=oct(stat.S_IMODE(before.st_mode)),
+                      setid=bool(before.st_mode&0o6000),single_link=before.st_nlink==1)
+                  acl=[]
+                  for key in ('system.posix_acl_access','system.posix_acl_default','security.capability'):
+                      try:raw=os.getxattr(p,key,follow_symlinks=False)
+                      except OSError as e:
+                          if e.errno not in {errno.ENODATA,errno.ENOTSUP,errno.EOPNOTSUPP}:raise
+                          raw=b''
+                      require(len(raw)<=4096)
+                      if key=='security.capability':result['file_capabilities']=bool(raw)
+                      else:
+                          require(not raw or (len(raw)>=4 and (len(raw)-4)%8==0))
+                          for offset in range(4,len(raw),8):
+                              tag,permission,number=struct.unpack('<HHI',raw[offset:offset+8])
+                              if tag in {2,8}:acl.append(overlap(number,tag==8))
+                  result['acl_overlap']='conflicting' if any(v in {'old-uid','fixture-pool','conflicting'} for v in acl) else ('unknown-unconfigured' if 'unknown-unconfigured' in acl else 'none-observed')
+                  if hash_bytes:result['sha256']=digest(scope['read'](p,67108864))
+                  after=p.lstat()
+                  result['stable']=all(getattr(before,k)==getattr(after,k) for k in ('st_dev','st_ino','st_uid','st_gid','st_mode','st_mtime_ns','st_ctime_ns'))
+                  return result
+              except FileNotFoundError:return {'state':'absent'}
+              except BaseException:return {'state':'unavailable'}
+          booleans={'yes','no','true','false','on','off','strict','read-only','tmpfs','full','identity','self','pick'}
+          prop_names=['Id','LoadState','ActiveState','SubState','FragmentPath','DropInPaths','User','Group','SupplementaryGroups',
+           'DynamicUser','PrivateUsers','NoNewPrivileges','RestrictSUIDSGID','PrivateTmp','RemoveIPC','ProtectSystem','ProtectHome',
+           'PermissionsStartOnly','UserNamespacePath','UIDMap','GIDMap','AmbientCapabilities','CapabilityBoundingSet','JoinsNamespaceOf','RootDirectory','RootImage',
+           'ExtensionImages','ExtensionDirectories','ReadWritePaths','ReadOnlyPaths','BindPaths','BindReadOnlyPaths',
+           'RuntimeDirectory','StateDirectory','CacheDirectory','LogsDirectory','ConfigurationDirectory',
+           'UserNamespacePath','UIDMap','GIDMap','ExecStart','ExecStartPre','ExecStartPost','ExecStop','ExecStopPost','MainPID','Wants','Requires','BindsTo','Triggers','TriggeredBy']
+          def effective(unit):
+              result=subprocess.run(['/usr/bin/systemctl','--system','--no-pager','show','--all','--property='+','.join(prop_names),'--',unit],
+                  capture_output=True,timeout=5,env={'PATH':'/usr/bin:/bin','HOME':'/nonexistent','LANG':'C.UTF-8'})
+              require(result.returncode==0 and len(result.stdout)<=262144)
+              return dict(line.split('=',1) for line in result.stdout.decode().splitlines() if '=' in line)
+          def identity_evidence(props,unit):
+              name=props.get('User') or unit.rsplit('.',1)[0]
+              group=props.get('Group') or name
+              configured=bool(props.get('User'))
+              valid=bool(re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]{0,30}',name))
+              user_rows=[r.split(':') for r in scope['bounded_bytes']('/etc/passwd',1000000).decode().splitlines()]
+              group_rows=[r.split(':') for r in scope['bounded_bytes']('/etc/group',1000000).decode().splitlines()]
+              static=[r for r in user_rows if r[0]==name]
+              static_group=[r for r in group_rows if r[0]==group]
+              try:
+                  user=pwd.getpwnam(name)
+                  uid=user.pw_uid
+                  current='static-fallback' if static else ('dynamic-range' if 61184<=uid<=65519 else 'unsupported-outside-range')
+                  memberships={g.gr_gid for g in grp.getgrall() if name in g.gr_mem}|{user.pw_gid}
+                  uid_class=overlap(uid);gid_classes=sorted({overlap(n,True) for n in memberships})
+                  primary_gid=overlap(user.pw_gid,True);membership_count=len(memberships)
+                  privileged_membership=any(g.gr_name in {'root','sudo','adm','docker','lxd','disk','shadow','systemd-journal'}
+                      and (g.gr_gid==user.pw_gid or name in g.gr_mem) for g in grp.getgrall())
+              except KeyError:
+                  current='absent-observed' if props.get('MainPID')=='0' and props.get('ActiveState')=='inactive' else 'unavailable'
+                  uid_class='absent';gid_classes=['unknown'];primary_gid='unknown';membership_count=0;privileged_membership='unavailable'
+              return dict(name_kind='explicit' if configured else 'derived',identity_name=safe_unit(name) if valid else 'unsupported-hash-derivation',
+                  static_user='present' if static else 'absent',static_group='present' if static_group else 'absent',
+                  static_uid_overlap=overlap(int(static[0][2])) if static else 'absent',
+                  static_gid_overlap=overlap(int(static_group[0][2]),True) if static_group else 'absent',
+                  current=current,uid_overlap=uid_class,primary_gid_class=primary_gid,nss_membership_count=membership_count,privileged_membership=privileged_membership,supplementary_gid_classes=gid_classes,
+                  supplementary_setting='present' if props.get('SupplementaryGroups') else 'empty',
+                  future_range='61184-65519',recycling=True,future_old999_overlap=False,future_fixture_pool_overlap=False)
+          targets={'systemd-networkd.service'}
+          for name,group_records in groups.items():
+              if any(b'DynamicUser=yes' in record[1] or b'DynamicUser=true' in record[1] for record in group_records):targets.add(name)
+          for unit in sorted(targets)[:8]:
+              if time.monotonic()>deadline:complete=False;break
+              try:
+                  first=effective(unit);ident=identity_evidence(first,unit)
+                  emit('identity-evidence',unit=safe_unit(unit),**ident)
+                  confinement={k:category(first.get(k),booleans) for k in
+                      ('DynamicUser','PrivateUsers','NoNewPrivileges','RestrictSUIDSGID','PrivateTmp','RemoveIPC','ProtectSystem','ProtectHome','PermissionsStartOnly')}
+                  confinement.update({k:('present' if first.get(k) else ('empty' if k in first else 'unavailable'))
+                      for k in ('UserNamespacePath','UIDMap','GIDMap','AmbientCapabilities','CapabilityBoundingSet','JoinsNamespaceOf','RootDirectory','RootImage','ExtensionImages','ExtensionDirectories')})
+                  confinement.update({k:('included' if k in first.get('CapabilityBoundingSet','').split() else 'not-listed')
+                      for k in ('CAP_SETUID','CAP_SETGID','CAP_SYS_ADMIN')})
+                  privileged_exec=False
+                  for record in groups.get(unit,[]):
+                      for line in scope['systemd_lines'](record[1]):
+                          if '=' in line:
+                              key,value=line.split('=',1)
+                              if key.startswith('Exec') and value.lstrip().startswith(('+','!')):privileged_exec=True
+                  confinement['configured_privileged_exec']='present' if privileged_exec else 'none-observed'
+                  emit('effective-confinement',unit=safe_unit(unit),properties=confinement,
+                       missing_properties=sorted(set(prop_names)-set(first))[:12])
+                  files=[]
+                  for kind,path in [('fragment',first.get('FragmentPath','')),*[('dropin',p) for p in first.get('DropInPaths','').split()]]:
+                      if not path:continue
+                      evidence=file_evidence(path,True);files.append((kind,path,evidence))
+                      emit('fragment-evidence',unit=safe_unit(unit),kind=kind,location=path_class(path),**evidence)
+                  for key in ('Wants','Requires','BindsTo','Triggers','TriggeredBy'):
+                      values=first.get(key,'').split()
+                      emit('activation-evidence',unit=safe_unit(unit),property=key,count=min(len(values),4096),
+                           related_networkd='systemd-networkd.service' in values,related_chrony='chrony-wait.service' in values,
+                           relationship_hash=digest(canonical(sorted(values))))
+                  for key in ('ExecStart','ExecStartPre','ExecStartPost','ExecStop','ExecStopPost'):
+                      value=first.get(key,'')
+                      if not value:continue
+                      paths=re.findall(r'(?:^|[ {;])path=([^ ;}]+)',value)
+                      if not paths:
+                          emit('executable-evidence',unit=safe_unit(unit),property=key,state='unavailable-format');continue
+                      for path in paths[:4]:
+                          evidence=file_evidence(path,True);files.append((key,path,evidence))
+                          emit('executable-evidence',unit=safe_unit(unit),property=key,basename=safe_unit(Path(path).name),**evidence)
+                  resource_count=0
+                  prefixes={'RuntimeDirectory':'/run','StateDirectory':'/var/lib','CacheDirectory':'/var/cache','LogsDirectory':'/var/log','ConfigurationDirectory':'/etc'}
+                  for key in ('ReadWritePaths','ReadOnlyPaths','BindPaths','BindReadOnlyPaths',*prefixes):
+                      for item in shlex.split(first.get(key,'')):
+                          if resource_count>=24:complete=False;break
+                          if '%' in item or '$' in item or ':' in item:
+                              emit('resource-evidence',unit=safe_unit(unit),property=key,state='unsupported-expression');continue
+                          path=str(Path(prefixes[key])/item) if key in prefixes else item.removeprefix('-')
+                          evidence=file_evidence(path);files.append((key,path,evidence));resource_count+=1
+                          emit('resource-evidence',unit=safe_unit(unit),property=key,**evidence)
+                  pid=int(first.get('MainPID','0'))
+                  if pid>0:
+                      try:
+                          # Actual process observations, no PID/cmdline/environment output.
+                          before=scope['bounded_bytes'](Path('/proc')/str(pid)/'stat',16384)
+                          status=scope['bounded_bytes'](Path('/proc')/str(pid)/'status',16384).decode().splitlines()
+                          uids=[int(v) for v in next(l for l in status if l.startswith('Uid:')).split()[1:]]
+                          gids=[int(v) for v in next(l for l in status if l.startswith('Gid:')).split()[1:]]
+                          emit('live-process',unit=safe_unit(unit),state='observed',uid_classes=sorted({overlap(v) for v in uids}),
+                               gid_classes=sorted({overlap(v,True) for v in gids}),stable=before.rsplit(b')',1)[1].split()[19]==scope['bounded_bytes'](Path('/proc')/str(pid)/'stat',16384).rsplit(b')',1)[1].split()[19])
+                      except BaseException:emit('live-process',unit=safe_unit(unit),state='unavailable')
+                  else:emit('live-process',unit=safe_unit(unit),state='absent-observed')
+                  second=effective(unit)
+                  emit('repeat-consistency',unit=safe_unit(unit),effective_stable=first==second,
+                       identity_stable=ident==identity_evidence(second,unit),
+                       file_evidence_stable=all(file_evidence(p,k in {'fragment','dropin'} or k.startswith('Exec'))==e for k,p,e in files))
+              except BaseException as error:
+                  code,reason,line=error_kind(error);emit('evidence-unavailable',unit=safe_unit(unit),code=code,reason=reason,line=line)
+
           emit('summary',records=len(records),unit_names=len(groups),complete=complete,refusal_categories=dict(counts),
                observation='baseline-runner',post_election_state='not-observed',release_acceptance=False)
-          
+
           PY
   guarded-full-election-e2e:
     if: github.event_name != 'workflow_dispatch' || !inputs.diagnostic_only
