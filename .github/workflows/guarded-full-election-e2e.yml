@@ -1,7 +1,7 @@
 name: Complete real election through guarded transport
 "on":
   push:
-    branches: [feat/guarded-local-runtime]
+    branches: [feat/guarded-local-runtime, validate/identity-admission-wp2]
   workflow_dispatch:
     inputs:
       diagnostic_only:
@@ -11,6 +11,67 @@ name: Complete real election through guarded transport
 permissions:
   contents: read
 jobs:
+  identity-admission-feedback:
+    name: 'Production identity feedback ONLY - NOT release acceptance'
+    if: github.event_name == 'push' && github.ref == 'refs/heads/validate/identity-admission-wp2'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11.9'
+      - name: Prepare locked production imports
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          printf 'FEEDBACK_PREP_STARTED=%s\n' "$(date +%s)" >> "$GITHUB_ENV"
+          python -m venv "$RUNNER_TEMP/identity-feedback-python"
+          gate_python="$RUNNER_TEMP/identity-feedback-python/bin/python"
+          timeout --kill-after=5s 60s "$gate_python" -m pip install --no-deps -r backend/voting/requirements.lock.txt > "$RUNNER_TEMP/identity-feedback-install.log" 2>&1 || { echo 'FAIL feedback preparation=dependency_install'; exit 1; }
+          "$gate_python" -m pip check > /dev/null 2>&1 || { echo 'FAIL feedback preparation=dependency_consistency'; exit 1; }
+          printf 'FEEDBACK_PREP_FINISHED=%s\n' "$(date +%s)" >> "$GITHUB_ENV"
+      - name: Actual production admission feedback - refusal is not acceptance
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          sudo -n --preserve-env=ImageOS,ImageVersion timeout --signal=TERM --kill-after=10s 240s "$RUNNER_TEMP/identity-feedback-python/bin/python" -I -B - <<'PY'
+          import hashlib,json,os,platform,re,subprocess,sys
+          sys.excepthook=lambda *args:print('FAIL feedback stage=bootstrap_or_execution category=unavailable',flush=True)
+          from pathlib import Path
+          sys.path.insert(0,str(Path.cwd()))
+          from deployment.local_demo_policy import source_fingerprint
+          from deployment.local_runtime_transition import identity_admission_feedback
+          def git(*args):
+              value=subprocess.check_output(['/usr/bin/git','-c','safe.directory='+str(Path.cwd()),*args],timeout=5,stderr=subprocess.DEVNULL).decode().strip()
+              if not re.fullmatch('[0-9a-f]{40}',value):raise RuntimeError('invalid provenance')
+              return value
+          plan=json.loads(Path('deployment/evote-local-demo-plan.json').read_bytes())
+          fingerprint=source_fingerprint()
+          if fingerprint!=plan['source_digest']:raise RuntimeError('fingerprint mismatch')
+          if git('rev-parse','HEAD')!='${{ github.sha }}':raise RuntimeError('commit mismatch')
+          systemd=subprocess.run(['/usr/bin/systemctl','--version'],capture_output=True,timeout=5,check=True)
+          match=re.match(rb'systemd ([0-9]{1,4})',systemd.stdout)
+          def safe(value):return value if re.fullmatch(r'[A-Za-z0-9_.+-]{1,96}',value or '') else 'unknown'
+          print('FEEDBACK_BINDING '+json.dumps(dict(commit=git('rev-parse','HEAD'),tree=git('rev-parse','HEAD^{tree}'),
+              source_fingerprint=fingerprint,workflow_sha256=hashlib.sha256(Path('.github/workflows/guarded-full-election-e2e.yml').read_bytes()).hexdigest(),
+              os=safe(platform.system()),kernel=safe(platform.release()),systemd=match[1].decode() if match else 'unknown',
+              image_os=safe(os.environ.get('ImageOS')),image_version=safe(os.environ.get('ImageVersion')),
+              protected_uids=[999,30050],protected_gids=[988],observation='baseline-runner',release_acceptance=False)),flush=True)
+          result=identity_admission_feedback(999,30050,[988])
+          print('FEEDBACK_RESULT '+json.dumps(result,sort_keys=True),flush=True)
+          sys.exit(0 if result['eligible'] else 1)
+          PY
+      - name: Preparation and feedback wall time
+        if: always()
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          if [[ ${FEEDBACK_PREP_STARTED:-} =~ ^[0-9]+$ && ${FEEDBACK_PREP_FINISHED:-} =~ ^[0-9]+$ ]]; then
+            printf 'FEEDBACK_TIMING preparation_seconds=%s post_preparation_seconds=%s release_acceptance=false\n' "$((FEEDBACK_PREP_FINISHED-FEEDBACK_PREP_STARTED))" "$(($(date +%s)-FEEDBACK_PREP_FINISHED))"
+          else
+            echo 'FEEDBACK_TIMING preparation=incomplete release_acceptance=false'
+          fi
   systemd-diagnostic-only:
     name: 'Systemd diagnostic ONLY - NOT release acceptance'
     if: github.event_name == 'workflow_dispatch' && inputs.diagnostic_only
@@ -340,7 +401,7 @@ jobs:
 
           PY
   guarded-full-election-e2e:
-    if: github.event_name != 'workflow_dispatch' || !inputs.diagnostic_only
+    if: github.ref != 'refs/heads/validate/identity-admission-wp2' && (github.event_name != 'workflow_dispatch' || !inputs.diagnostic_only)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:

@@ -535,6 +535,144 @@ After wiring that fixture in hosted execution, retain all four default continuit
 phases and independent tally/publication verification. Live Docker, complete
 identity-plus-PostgreSQL execution and physical power loss remain separate gates.
 
+## Stabilization contract v1 — bounded deployment, feedback before correction
+
+This contract freezes the support envelope, not release or guest approval. It
+does not certify the current candidate eligible. No arbitrary-host compatibility
+is claimed. Compatibility corrections follow fast feedback, not the reverse.
+
+### Supported environment and evidence
+
+* Dedicated Ubuntu Server 24.04 LTS amd64, initial host user namespace, systemd
+  255 semantics, qualified GA kernel, local files/systemd NSS and rootful Docker.
+  Exact installation-image, kernel/systemd/Docker/runtime package revisions,
+  package inventory, manager search paths and effective configuration must be
+  recorded and independently qualified before deployment. Those exact revisions
+  are not yet qualified: an OS family string is not sufficient evidence.
+* Existing digest-pinned PostgreSQL 18 image and unchanged container, network and
+  volume contracts. Verify actual mappings; account for future UID 0/999 and GID
+  0/101/999 and observed supplementary groups. UID and GID domains stay distinct.
+* Twelve verified dedicated nonlogin accounts, collision-checked candidate UID,
+  supported visible local mounts, readable ownership/ACL evidence, complete
+  relevant process identity and systemd/cron resource observations. No opaque
+  account-associated resource stores. Unknown, inaccessible or changing required
+  evidence refuses; no resource deletion or service masking to obtain admission.
+* Trust administrative root, independently approved raw source/manifests, guest
+  observation and installed account procedure. Hashes do not prove an inventory
+  complete or protect against malicious root. Preserve the independent host
+  resource review; profile checks never manufacture operator approval.
+
+Unsupported v1 migration environments include additional NSS backends, hidden
+or unsupported filesystems/resources, stopped remapped/rootless database mapping
+assumptions, unproved namespace modes and DynamicUser/PrivateUsers combinations.
+Generated links with a separately resolving logical unit remain refused until
+their distinct proof is implemented and independently accepted. Templates,
+aliases, drop-ins and activation edges remain subject to existing validators.
+The two known refused classes are not waived by this contract.
+
+### Invariants and acceptance boundary
+
+Keep the generation/controller lock order, inherited lock lifetime, durable
+identity barrier, separate BEGIN/operator/COMMIT authorization, exact UID-only
+delta, fresh boot approval, exact plan/ciphertext copying and compatible lineage.
+Keep production cryptography, SQL/ACL/session assertions, private credential
+capability, quiescence and runtime isolation unchanged. Safe managed stop remains
+available after runtime isolation refusal, but never bypasses a pending barrier.
+
+Existing normal acceptance routing remains unchanged: both workflows, default
+election, zero-skip clean-export suite, all four continuity phases, final
+receipts/Admin invalidation and mandatory native identity/PostgreSQL completion.
+Every actual sensitive operation revalidates mutable evidence. No feedback result
+is cached as transaction authorization or substituted for retained-resource proof.
+
+### Read-only developer feedback, before expensive execution
+
+The internal production `identity_admission_feedback` function invokes the actual
+manager snapshot, process observer, link validator and whole installed-unit
+aggregate checker. It does not reconstruct their predicates or change admission.
+It checks representative protected UIDs 999/30050 and supplied protected GIDs.
+It continues independent link, manager and aggregate checks after safe refusals;
+an aggregate refusal remains first-failure within that dependent graph. Omitted
+unreadable/refused links make inventory incomplete, never eligible.
+
+`execution_completed` means feedback reached its final reporting boundary, not
+that admission passed. `evidence_complete` (also exposed as the compatibility
+field `complete`) is false after any collector refusal, unavailable observation,
+drift or budget exhaustion. `predicates_satisfied` and `eligible` additionally
+require no reported refusal/conflict. Neither means full host eligibility.
+Per-process failures are recorded without treating disappearance as absence;
+subsequent independent process observations continue while budget remains.
+Both UIDs require independent strict bounds 0 < UID < 2^32-1, exact integer
+types (not booleans), and explicit inequality. The deadline is checked before
+and after validator calls and at the final reporting boundary; the external
+hard timeout remains mandatory.
+
+Its fixed output categories are `conflict`, `unsupported`, `unavailable`,
+`observation_drift`, `budget_exhausted`, and `refused` (the production refusal is
+not specific enough to infer a cause). Counts saturate at 4096. No unit names,
+PIDs, paths, configurations, identities or exception text are output. The 180s
+cooperative budget is not a hard timeout; the caller imposes 240s. At most 4096
+processes/records and 16384 unit-directory entries are examined. Production
+subprocess timeouts remain in effect. There is no retry or mutation/cleanup.
+
+On a prepared, reviewed disposable Linux environment, from the candidate root,
+using its locked Python environment (root required), run:
+
+```sh
+timeout --signal=TERM --kill-after=10s 240s /ABS/LOCKED/PYTHON -B -c '
+import json,sys
+from deployment.local_runtime_transition import identity_admission_feedback
+r=identity_admission_feedback(999,30050,[988])
+print(json.dumps(r,sort_keys=True))
+sys.exit(0 if r["eligible"] else 1)'
+```
+
+Exit 1 with the known refusal classes is a successful *feedback milestone*, not
+a gate pass. Timeout/privilege errors fail the gate. Use this only on disposable
+reviewed candidates without real credentials. No special operational CLI or
+workflow dispatch interface is added. Dependencies and root visibility are
+prerequisites; Docker, database initialization and the election are unnecessary
+for this systemd/process stage. Full filesystem/NSS/database eligibility remains
+an additional production requirement, not something this gate claims to prove.
+
+### Unpublished candidate and approval boundaries
+
+For local feedback, transfer a raw-blob export plus exact candidate overlays to
+a disposable Ubuntu VM; externally verify the inventory, install only locked
+dependencies, and run the command above. No Git history or real secrets are
+required by this feedback stage. Preserve the export identity and measured time.
+WSL is useful partial evidence, not the qualified deployment profile.
+
+The approved isolated branch is `validate/identity-admission-wp2`. An exact push
+filter in the existing Full Election workflow selects only the production
+feedback job on that branch. The expensive acceptance job explicitly excludes
+it, including normal manual dispatch on that branch. Existing feature pushes
+and diagnostic-only dispatch retain their behavior. Do not open a PR or manually
+dispatch another workflow for this fixture branch. No new workflow path or
+historical allowance addition is required.
+
+One authorized candidate commit/push triggers one feedback run. Further pushes
+need separate approval. It installs locked Python dependencies, checks the exact
+event commit and source fingerprint, and invokes the real production function
+as root on ubuntu-24.04. It records tree, fingerprint, workflow hash, filtered
+runner image/kernel/systemd identity, preparation/collector/post-preparation
+time, and non-authorizing bounded results. Job and push-to-result time are
+reported separately from Actions timestamps and the recorded push time.
+No credentials, account provisioning, service changes, database operations,
+Node/Go/browser/election setup or release acceptance are involved. The job has
+read-only token permission, no persisted checkout credential and a five-minute
+outer job bound. Dependency/network setup can exhaust that bound: report failure
+rather than omit admission checks. Refusals propagate failure, not successful
+eligibility. Inspect actual runner observations; synthetic reproduction is not
+proof that both hosted refusal classes were encountered.
+
+GO for consolidated corrections only after independent review of this contract
+and gate, production-path reproduction of the known classes, bounded sanitized
+failure controls and measured prepared-environment execution. HOLD acceptance
+until exact profile revisions qualify, all required evidence is available, both
+existing workflows pass and native R2 actually completes. Stop if a correction
+requires weakening resource, identity, custody or transaction guarantees.
+
 ## Mandatory native identity gate (unpublished candidate)
 
 The full retained journey now invokes a native identity fixture only after the

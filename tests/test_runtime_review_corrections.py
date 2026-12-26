@@ -1222,6 +1222,132 @@ def test_nonloading_job_listing_format_is_strict(monkeypatch,job_text,refused):
         assert len(value['jobs'])==(0 if not job_text else 1)
 
 
+@linux
+def test_feedback_known_refusals_use_production_validators(dangling_systemd_lab,monkeypatch):
+    root,search,link,manager=dangling_systemd_lab
+    manager['units']=[dict(unit=link.name,load='loaded',active='active',sub='running')]
+    # Reproduced configuration classes, not unit-name acceptance exceptions.
+    (search/'dynamic.service').write_bytes(b'[Service]\nDynamicUser=yes\nPrivateUsers=yes\n')
+    monkeypatch.setattr(t,'systemd_identity_snapshot',lambda *a:'snapshot')
+    result=t.identity_admission_feedback(999,30050,[988])
+    assert any(v['stage']=='link' and v['code']=='LIFECYCLE' for v in result['refusals'])
+    assert any(v['stage']=='aggregate' and v['code']=='ENVIRONMENT' for v in result['refusals'])
+    assert not result['eligible'] and not result['release_acceptance']
+    assert not result['full_host_eligibility']
+
+
+@linux
+@pytest.mark.parametrize('failure',['permission','unknown','drift','deadline','process_conflict'])
+def test_feedback_bounded_failures_and_secret_suppression(dangling_systemd_lab,monkeypatch,failure):
+    root,search,link,manager=dangling_systemd_lab
+    (search/'safe.service').write_bytes(b'[Service]\nUser=1000\n')
+    monkeypatch.setattr(t,'systemd_identity_snapshot',lambda *a:'snapshot')
+    if failure in {'permission','unknown'}:
+        def failed(*a):raise (PermissionError if failure=='permission' else RuntimeError)('SECRET_CANARY')
+        monkeypatch.setattr(t,'systemd_unit_link',failed)
+    elif failure=='drift':
+        calls=[0];original=t.systemd_unit_link
+        def changed(path):
+            calls[0]+=1
+            return original(path) if calls[0]==1 else (None,None,{'SECRET_CANARY':True})
+        monkeypatch.setattr(t,'systemd_unit_link',changed)
+    elif failure=='deadline':
+        ticks=[0]
+        def clock():ticks[0]+=200;return ticks[0]
+        monkeypatch.setattr(t.time,'monotonic',clock)
+    else:
+        monkeypatch.setattr(t,'process_identity',lambda pid:dict(uids=[999],gids=[988],groups=[]))
+    result=t.identity_admission_feedback(999,30050,[988])
+    assert not result['eligible'] and 'SECRET_CANARY' not in json.dumps(result)
+    assert len(result['refusals'])<=40 and all(0<v['count']<=4096 for v in result['refusals'])
+    categories={v['category'] for v in result['refusals']}
+    assert {'permission':'unavailable','unknown':'unavailable','drift':'observation_drift',
+        'deadline':'budget_exhausted','process_conflict':'conflict'}[failure] in categories
+
+
+@linux
+def test_feedback_success_cannot_authorize_transition(dangling_systemd_lab,monkeypatch):
+    root,search,link,manager=dangling_systemd_lab
+    (search/'safe.service').write_bytes(b'[Service]\nUser=1000\n')
+    monkeypatch.setattr(t,'systemd_identity_snapshot',lambda *a:'snapshot')
+    monkeypatch.setattr(t,'process_identity',lambda pid:dict(uids=[0],gids=[0],groups=[]))
+    monkeypatch.setattr(t.Generations,'identity_begin',lambda *a:pytest.fail('mutation'))
+    result=t.identity_admission_feedback(999,30050,[988])
+    assert result['eligible'] and result['complete']
+    assert result['release_acceptance'] is result['full_host_eligibility'] is False
+
+
+@linux
+@pytest.mark.parametrize('gids',[[],[True],[-1],[1]*33])
+def test_feedback_invalid_protected_identity_refuses(gids):
+    with pytest.raises(ReviewRefused):t.identity_admission_feedback(999,30050,gids)
+
+
+@linux
+@pytest.mark.parametrize('old,new',[(0,30050),(-1,30050),(2**32-1,30050),
+    (2**32,30050),(999,0),(999,-1),(999,2**32-1),(999,2**32),
+    (True,30050),(999,False),('999',30050),(999,30050.0),(999,999)])
+def test_feedback_uid_bounds_and_types(old,new):
+    with pytest.raises(ReviewRefused):t.identity_admission_feedback(old,new,[988])
+
+
+@linux
+@pytest.mark.parametrize('old,new',[(1,2**32-2),(2**32-2,1)])
+def test_feedback_valid_uid_edges(dangling_systemd_lab,monkeypatch,old,new):
+    root,search,link,manager=dangling_systemd_lab
+    (search/'safe.service').write_bytes(b'[Service]\nUser=1000\n')
+    monkeypatch.setattr(t,'systemd_identity_snapshot',lambda *a:'snapshot')
+    monkeypatch.setattr(t,'process_identity',lambda pid:dict(uids=[0],gids=[0],groups=[]))
+    assert t.identity_admission_feedback(old,new,[988])['eligible']
+
+
+@linux
+@pytest.mark.parametrize('kind',['refused','unavailable','overrun','aggregate_overrun'])
+def test_feedback_manager_completion_and_late_deadline(dangling_systemd_lab,monkeypatch,kind):
+    root,search,link,manager=dangling_systemd_lab
+    (search/'safe.service').write_bytes(b'[Service]\nUser=1000\n')
+    clock=[0];monkeypatch.setattr(t.time,'monotonic',lambda:clock[0])
+    monkeypatch.setattr(t,'process_identity',lambda pid:dict(uids=[0],gids=[0],groups=[]))
+    def observe(*a):
+        if kind=='refused':raise ReviewRefused('ENVIRONMENT')
+        if kind=='unavailable':raise PermissionError('SECRET_CANARY')
+        if kind=='overrun':clock[0]=181
+        return 'snapshot'
+    monkeypatch.setattr(t,'systemd_identity_snapshot',observe)
+    if kind=='aggregate_overrun':
+        def aggregate(*a,**k):clock[0]=181;return 'proof'
+        monkeypatch.setattr(t,'systemd_check_units',aggregate)
+    result=t.identity_admission_feedback(999,30050,[988])
+    assert result['execution_completed']
+    assert not any(result[k] for k in ('complete','evidence_complete','predicates_satisfied','eligible'))
+    assert 'SECRET_CANARY' not in json.dumps(result)
+    assert any(v['category']==('budget_exhausted' if 'overrun' in kind else
+        'unsupported' if kind=='refused' else 'unavailable') for v in result['refusals'])
+
+
+@linux
+@pytest.mark.parametrize('failure',[FileNotFoundError,PermissionError,ReviewRefused])
+def test_feedback_unavailable_process_does_not_hide_later_conflict(dangling_systemd_lab,monkeypatch,failure):
+    root,search,link,manager=dangling_systemd_lab
+    (search/'safe.service').write_bytes(b'[Service]\nUser=1000\n')
+    monkeypatch.setattr(t,'systemd_identity_snapshot',lambda *a:'snapshot')
+    original=t.Path.iterdir
+    monkeypatch.setattr(t.Path,'iterdir',lambda path:iter([Path('/proc/111'),Path('/proc/222')])
+        if path==Path('/proc') else original(path))
+    seen=[]
+    def process(pid):
+        seen.append(pid)
+        if pid==111:raise failure('IDENTITY' if failure is ReviewRefused else 'SECRET_CANARY')
+        return dict(uids=[999],gids=[988],groups=[])
+    monkeypatch.setattr(t,'process_identity',process)
+    result=t.identity_admission_feedback(999,30050,[988])
+    assert seen==[111,222] and result['process_samples']==1
+    assert not result['evidence_complete'] and not result['eligible']
+    assert any(v['stage']=='process_sample' for v in result['refusals'])
+    assert any(v['stage']=='processes' and v['category']=='conflict' for v in result['refusals'])
+    assert 'SECRET_CANARY' not in json.dumps(result)
+
+
 def systemd_diagnostic_payload():
     import yaml,ast
     value=yaml.safe_load((Path(t.__file__).parents[1]/'.github/workflows/guarded-full-election-e2e.yml').read_text())
@@ -1236,13 +1362,41 @@ def test_diagnostic_routing_preserves_normal_acceptance():
     value,job,code=systemd_diagnostic_payload()
     assert value['on']['workflow_dispatch']['inputs']['diagnostic_only']['default'] is False
     assert job['if']=="github.event_name == 'workflow_dispatch' && inputs.diagnostic_only"
-    assert value['jobs']['guarded-full-election-e2e']['if']=="github.event_name != 'workflow_dispatch' || !inputs.diagnostic_only"
+    assert value['jobs']['guarded-full-election-e2e']['if']=="github.ref != 'refs/heads/validate/identity-admission-wp2' && (github.event_name != 'workflow_dispatch' || !inputs.diagnostic_only)"
     assert job['runs-on']=='ubuntu-24.04' and job['timeout-minutes']==5
     assert '180s python3 -I -S -B' in job['steps'][-1]['run']
     assert value['permissions']=={'contents':'read'}
     assert 'NOT release acceptance' in job['name']
     assert 'upload-artifact' not in str(job)
     assert 'state' in code and 'post_election_state' in code
+
+
+def test_isolated_feedback_routing_and_actual_production_call():
+    import ast
+    value,_,_=systemd_diagnostic_payload()
+    assert value['on']['push']['branches']==['feat/guarded-local-runtime','validate/identity-admission-wp2']
+    job=value['jobs']['identity-admission-feedback']
+    assert job['if']=="github.event_name == 'push' && github.ref == 'refs/heads/validate/identity-admission-wp2'"
+    assert job['runs-on']=='ubuntu-24.04' and job['timeout-minutes']==5
+    command=job['steps'][3]['run'];code=command.split("<<'PY'\n",1)[1].rsplit('\nPY',1)[0]
+    tree=ast.parse(code)
+    assert any(isinstance(n,ast.ImportFrom) and n.module=='deployment.local_runtime_transition'
+        and any(a.name=='identity_admission_feedback' for a in n.names) for n in ast.walk(tree))
+    assert any(isinstance(n,ast.Call) and isinstance(n.func,ast.Name) and n.func.id=='identity_admission_feedback'
+        and [ast.literal_eval(a) for a in n.args]==[999,30050,[988]] for n in ast.walk(tree))
+    for text in ('240s','source_fingerprint','source_digest','${{ github.sha }}','HEAD^{tree}',
+        'FEEDBACK_BINDING','FEEDBACK_RESULT',"sys.exit(0 if result['eligible'] else 1)"):
+        assert text in command
+    assert value['permissions']=={'contents':'read'} and 'continue-on-error' not in str(job)
+    assert 'ast.parse' not in code and 'exec(' not in code and 'pytest' not in str(job)
+    # Enumerate supported routing without changing expression semantics.
+    for validation in (False,True):
+        for event in ('push','workflow_dispatch'):
+            for diagnostic in (False,True):
+                acceptance=not validation and (event!='workflow_dispatch' or not diagnostic)
+                feedback=validation and event=='push'
+                assert not (acceptance and feedback)
+                if not validation:assert acceptance==(event!='workflow_dispatch' or not diagnostic)
 
 
 def test_diagnostic_field_filters_and_output_bound(capsys):

@@ -666,6 +666,119 @@ def systemd_unit_link(path):
     systemd_alias_identity(raw,systemd_unit_name(path),systemd_unit_name(target))
     return raw,systemd_unit_name(target),None
 
+def identity_admission_feedback(old_uid,new_uid,protected_gids):
+    """Read-only developer gate; never authorization or complete host eligibility.
+
+    Invoke production readers/validators without changing their refusal policy.
+    Independent link failures do not hide the aggregate/manager refusal. Missing
+    records make the result incomplete, not an acceptable partial inventory.
+    The caller must impose an outer timeout: this deadline is cooperative.
+    """
+    started=time.monotonic(); deadline=started+180
+    require(os.name=='posix' and os.geteuid()==0,'OWNERSHIP')
+    require(Path('/proc/self/ns/user').stat().st_ino==Path('/proc/1/ns/user').stat().st_ino,'OWNERSHIP')
+    require(type(old_uid) is int and type(new_uid) is int
+        and 0<old_uid<2**32-1 and 0<new_uid<2**32-1 and old_uid!=new_uid,'CONFIG')
+    require(type(protected_gids) in {tuple,list} and 0<len(protected_gids)<=32
+        and all(type(n) is int and 0<n<2**32-1 for n in protected_gids),'CONFIG')
+    counts={};records=[];system=set();other=set();visited=set();links=[]
+    sampled=0;files=0;incomplete=False
+    def note(stage,category,code):
+        key=(stage,category,code);counts[key]=min(4096,counts.get(key,0)+1)
+    def check(stage,call):
+        nonlocal incomplete
+        if time.monotonic()>=deadline:
+            incomplete=True;note(stage,'budget_exhausted','ENVIRONMENT');return None
+        result=None
+        try:result=call()
+        except ReviewRefused as error:
+            incomplete=True
+            code=error.code if error.code in CODES else 'UNKNOWN'
+            category={'OWNERSHIP':'conflict','ENVIRONMENT':'unsupported'}.get(code,'refused')
+            note(stage,category,code)
+        except (FileNotFoundError,PermissionError,OSError,subprocess.SubprocessError):
+            incomplete=True;note(stage,'unavailable','UNKNOWN')
+        except Exception:
+            incomplete=True;note(stage,'unavailable','UNKNOWN')
+        # A validator may exhaust the budget internally before returning.
+        if time.monotonic()>=deadline:
+            incomplete=True;note(stage,'budget_exhausted','ENVIRONMENT');return None
+        return result
+    check('manager',lambda:systemd_identity_snapshot(old_uid,new_uid))
+    def processes():
+        nonlocal sampled,incomplete
+        pids=sorted(p for p in Path('/proc').iterdir() if p.name.isdigit())
+        require(len(pids)<=MAX_PROCESSES,'ENVIRONMENT')
+        for path in pids:
+            if time.monotonic()>=deadline:
+                incomplete=True;note('processes','budget_exhausted','ENVIRONMENT');return
+            sample=check('process_sample',lambda:process_identity(int(path.name)))
+            if sample is None:continue
+            sampled+=1
+            if {old_uid,new_uid}&set(sample['uids']) or set(protected_gids)&set(sample['gids']+sample['groups']):
+                note('processes','conflict','LIFECYCLE')
+    check('processes',processes)
+    suffixes={'.service','.socket','.timer','.path','.target','.mount','.automount','.slice','.swap','.scope','.device','.conf'}
+    def collect():
+        nonlocal files,incomplete
+        for folder in SYSTEMD_ROOTS:
+            base=Path(folder)
+            # lstat distinguishes absence from unreadable roots and broken links.
+            try:base.lstat()
+            except FileNotFoundError:continue
+            actual=base.resolve(strict=True)
+            if actual in visited:continue
+            visited.add(actual)
+            def fail(error):raise error
+            for directory,names,leaves in os.walk(base,followlinks=False,onerror=fail):
+                for name in sorted(names+leaves):
+                    files+=1
+                    if files>16384 or time.monotonic()>=deadline:
+                        incomplete=True;note('inventory','budget_exhausted','ENVIRONMENT');return
+                    path=Path(directory)/name
+                    if path.suffix not in suffixes or (path.is_dir() and not path.is_symlink()):continue
+                    def fragment():
+                        before=path.lstat();origin=systemd_unit_name(path)
+                        if stat.S_ISLNK(before.st_mode):
+                            raw,origin,absence=systemd_unit_link(path)
+                            links.append((path,raw,origin,absence))
+                        else:raw=bounded_bytes(path,1000000)
+                        after=path.lstat()
+                        # Reading may update atime; it is not identity/config drift.
+                        def stable(value):
+                            return (value.st_dev,value.st_ino,value.st_uid,value.st_gid,
+                                value.st_mode,value.st_size,value.st_mtime_ns,value.st_ctime_ns)
+                        if stable(before)!=stable(after):
+                            note('inventory','observation_drift','IDENTITY');return None
+                        return raw,origin
+                    result=check('link' if path.is_symlink() else 'fragment',fragment)
+                    if result is None:incomplete=True;continue
+                    raw,origin=result
+                    if raw is None:continue
+                    if len(records)>=4096:
+                        incomplete=True;note('inventory','budget_exhausted','ENVIRONMENT');return
+                    unit=systemd_unit_name(path);records.append((unit,raw,origin))
+                    (system if '/user' not in folder and '/xdg/' not in folder else other).add(unit)
+        for path,raw,origin,absence in links:
+            second=check('link_repeat',lambda:systemd_unit_link(path))
+            if second!=(raw,origin,absence):
+                incomplete=True;note('link_repeat','observation_drift','IDENTITY')
+    check('inventory',collect)
+    if records:check('aggregate',lambda:systemd_check_units(records,old_uid,new_uid,system_units=system-other))
+    else:incomplete=True;note('inventory','unavailable','UNKNOWN')
+    finished=time.monotonic()
+    if finished>=deadline:
+        incomplete=True;note('final','budget_exhausted','ENVIRONMENT')
+    satisfied=not counts and not incomplete
+    # Fixed categories and bounded counts only; no paths, names, IDs or exception text.
+    return dict(schema=1,release_acceptance=False,full_host_eligibility=False,
+        scope='production-systemd-and-process-admission',execution_completed=True,
+        evidence_complete=not incomplete,complete=not incomplete,predicates_satisfied=satisfied,
+        eligible=satisfied,elapsed_ms=max(0,int((finished-started)*1000)),
+        process_samples=min(sampled,MAX_PROCESSES),unit_records=len(records),
+        refusals=[dict(stage=s,category=c,code=k,count=n) for (s,c,k),n in sorted(counts.items())])
+
+
 def identity_evidence(runtime,boundary,new_uid,old_uid,review_path,store):
     """Conservative dedicated-host profile; unknown categories fail closed.
 
