@@ -85,6 +85,8 @@ REFUSAL_CHECKS = frozenset({
     'switch_verify_2', 'switch_verify_4', 'verify_check_1', 'verify_guard_1',
     'verify_guard_2', 'verify_probe_2', 'verify_probe_3', 'write_guard_1',
 })
+REFUSAL_CHECKS = REFUSAL_CHECKS | frozenset(('systemd_namespace_01', 'systemd_namespace_02', 'systemd_namespace_03', 'systemd_namespace_04', 'systemd_namespace_05', 'systemd_namespace_06', 'systemd_namespace_07', 'systemd_namespace_08', 'systemd_namespace_09', 'systemd_namespace_10', 'systemd_namespace_11', 'systemd_namespace_12', 'systemd_namespace_13', 'systemd_namespace_14', 'systemd_namespace_15', 'systemd_namespace_16', 'systemd_namespace_17', 'systemd_namespace_18', 'systemd_namespace_19', 'systemd_namespace_20', 'systemd_namespace_21', 'systemd_namespace_22', 'systemd_namespace_23', 'systemd_namespace_24', 'systemd_namespace_25', 'systemd_namespace_26', 'systemd_namespace_27', 'systemd_manager_01', 'systemd_manager_02', 'systemd_manager_03', 'systemd_manager_04', 'systemd_manager_05', 'systemd_manager_06', 'systemd_manager_07', 'systemd_manager_08', 'systemd_manager_09', 'systemd_manager_10', 'systemd_manager_11', 'systemd_manager_12', 'systemd_manager_13', 'systemd_manager_14', 'systemd_manager_15', 'systemd_manager_16', 'systemd_manager_17', 'systemd_manager_18', 'systemd_link_01', 'systemd_link_02', 'systemd_link_03', 'systemd_link_04', 'systemd_link_05', 'systemd_link_06', 'systemd_link_07', 'systemd_link_08', 'systemd_link_09', 'systemd_link_10'))
+
 PROBE_CHECKS = frozenset({'bootstrap','imports','repository','root_binding','plan_build',
     'plan_load','runtime_contract','executable_python','executable_node','executable_signer','guest','boot','output'})
 
@@ -297,6 +299,12 @@ def systemd_lines(raw):
     require(not pending,'IDENTITY')
 
 
+def _systemd_require(condition,code,*,identifier):
+    """Attach a finite predicate identity without changing refusal semantics."""
+    with diagnostic_check(identifier):
+        require(condition,code)
+
+
 def systemd_namespace_evidence(properties,unit,old_uid,new_uid,system_scope):
     """Prove a bounded boolean mapping and its identity/resource envelope.
 
@@ -304,70 +312,70 @@ def systemd_namespace_evidence(properties,unit,old_uid,new_uid,system_scope):
     remains mandatory; successful namespace creation is not presumed.
     """
     import pwd,grp,shlex
-    require(system_scope,'ENVIRONMENT')
+    _systemd_require(system_scope,'ENVIRONMENT',identifier='systemd_namespace_01')
     def single(key,default=''):
-        values=set(properties.get(key,[default]));require(len(values)==1,'IDENTITY')
+        values=set(properties.get(key,[default]));_systemd_require(len(values)==1,'IDENTITY',identifier='systemd_namespace_02')
         return next(iter(values))
-    require(single('PrivateUsers').lower() in {'yes','true','on','1'},'ENVIRONMENT')
-    require(single('DynamicUser','no').lower() in {'','no','false','off','0'},'ENVIRONMENT')
+    _systemd_require(single('PrivateUsers').lower() in {'yes','true','on','1'},'ENVIRONMENT',identifier='systemd_namespace_03')
+    _systemd_require(single('DynamicUser','no').lower() in {'','no','false','off','0'},'ENVIRONMENT',identifier='systemd_namespace_04')
     for key in ('JoinsNamespaceOf','UserNamespacePath','UIDMap','GIDMap','AmbientCapabilities'):
-        require(not single(key),'ENVIRONMENT')
-    require(single('PermissionsStartOnly','no').lower() in {'','no','false','off','0'},'ENVIRONMENT')
-    require(single('ProtectSystem')=='strict' and single('ProtectHome').lower()
-        in {'yes','true','1','read-only','tmpfs'},'ENVIRONMENT')
+        _systemd_require(not single(key),'ENVIRONMENT',identifier='systemd_namespace_05')
+    _systemd_require(single('PermissionsStartOnly','no').lower() in {'','no','false','off','0'},'ENVIRONMENT',identifier='systemd_namespace_06')
+    _systemd_require(single('ProtectSystem')=='strict' and single('ProtectHome').lower()
+        in {'yes','true','1','read-only','tmpfs'},'ENVIRONMENT',identifier='systemd_namespace_07')
     user=single('User');user=systemd_expand(user,unit) if '%' in user else user
-    require(user and '$' not in user,'IDENTITY')
+    _systemd_require(user and '$' not in user,'IDENTITY',identifier='systemd_namespace_08')
     entry=pwd.getpwuid(int(user)) if user.isdecimal() else pwd.getpwnam(user)
-    require(entry.pw_uid>0 and entry.pw_name!='evote_voting','OWNERSHIP')
+    _systemd_require(entry.pw_uid>0 and entry.pw_name!='evote_voting','OWNERSHIP',identifier='systemd_namespace_09')
     group=single('Group');group=systemd_expand(group,unit) if '%' in group else group
     primary=grp.getgrgid(int(group)) if group.isdecimal() else (grp.getgrnam(group) if group else grp.getgrgid(entry.pw_gid))
     nobody=pwd.getpwnam('nobody')
-    require(int(bounded_bytes('/proc/sys/kernel/overflowuid').strip())==nobody.pw_uid
-        and int(bounded_bytes('/proc/sys/kernel/overflowgid').strip())==nobody.pw_gid,'IDENTITY')
+    _systemd_require(int(bounded_bytes('/proc/sys/kernel/overflowuid').strip())==nobody.pw_uid
+        and int(bounded_bytes('/proc/sys/kernel/overflowgid').strip())==nobody.pw_gid,'IDENTITY',identifier='systemd_namespace_10')
     mapped={0,entry.pw_uid,nobody.pw_uid}
-    require(not mapped & {old_uid,new_uid},'OWNERSHIP')
+    _systemd_require(not mapped & {old_uid,new_uid},'OWNERSHIP',identifier='systemd_namespace_11')
     memberships=[g for g in grp.getgrall() if entry.pw_name in g.gr_mem]
-    require(len(memberships)<=1024,'IDENTITY')
+    _systemd_require(len(memberships)<=1024,'IDENTITY',identifier='systemd_namespace_12')
     group_records=[primary,*memberships]
     groups={0,primary.gr_gid,nobody.pw_gid,*[g.gr_gid for g in memberships]};resources=[];executables=[]
     for value in properties.get('SupplementaryGroups',[]):
         for name in value.split():
-            require('%' not in name and '$' not in name,'IDENTITY')
+            _systemd_require('%' not in name and '$' not in name,'IDENTITY',identifier='systemd_namespace_13')
             item=grp.getgrgid(int(name)) if name.isdecimal() else grp.getgrnam(name)
             group_records.append(item);groups.add(item.gr_gid)
-    require(not {'root','sudo','adm','docker','lxd','disk','shadow','systemd-journal'}
-        & {g.gr_name for g in group_records},'ENVIRONMENT')
+    _systemd_require(not {'root','sudo','adm','docker','lxd','disk','shadow','systemd-journal'}
+        & {g.gr_name for g in group_records},'ENVIRONMENT',identifier='systemd_namespace_14')
     for key in ('ReadWritePaths','ReadOnlyPaths','BindPaths','BindReadOnlyPaths'):
         for value in properties.get(key,[]):
             for item in shlex.split(value):
-                require('%' not in item and '$' not in item and ':' not in item,'IDENTITY')
+                _systemd_require('%' not in item and '$' not in item and ':' not in item,'IDENTITY',identifier='systemd_namespace_15')
                 path=Path(item.removeprefix('-'))
-                require(path.is_absolute() and '..' not in path.parts and not path.is_symlink() and path.resolve(strict=True)==path,'OWNERSHIP')
-                info=path.lstat();require(info.st_uid not in {old_uid,new_uid},'OWNERSHIP')
-                if key in {'ReadWritePaths','BindPaths'}:require(info.st_uid in {0,entry.pw_uid},'IDENTITY')
+                _systemd_require(path.is_absolute() and '..' not in path.parts and not path.is_symlink() and path.resolve(strict=True)==path,'OWNERSHIP',identifier='systemd_namespace_16')
+                info=path.lstat();_systemd_require(info.st_uid not in {old_uid,new_uid},'OWNERSHIP',identifier='systemd_namespace_17')
+                if key in {'ReadWritePaths','BindPaths'}:_systemd_require(info.st_uid in {0,entry.pw_uid},'IDENTITY',identifier='systemd_namespace_18')
                 resources.append([str(path),info.st_dev,info.st_ino,info.st_uid,info.st_gid,info.st_mode])
     for key,values in properties.items():
         if not key.startswith('Exec'):continue
         for value in values:
             if not value:continue
-            argv=shlex.split(value);require(argv and argv[0].startswith('/'),'ENVIRONMENT')
-            require(not any(c in value for c in ('$', '%',chr(96))),'ENVIRONMENT')
-            path=Path(argv[0]);require(path.name not in {'sh','bash','dash','env','sudo','su','setpriv','nsenter','unshare'},'ENVIRONMENT')
+            argv=shlex.split(value);_systemd_require(argv and argv[0].startswith('/'),'ENVIRONMENT',identifier='systemd_namespace_19')
+            _systemd_require(not any(c in value for c in ('$', '%',chr(96))),'ENVIRONMENT',identifier='systemd_namespace_20')
+            path=Path(argv[0]);_systemd_require(path.name not in {'sh','bash','dash','env','sudo','su','setpriv','nsenter','unshare'},'ENVIRONMENT',identifier='systemd_namespace_21')
             info=path.lstat()
-            require(stat.S_ISREG(info.st_mode) and info.st_uid==0 and not info.st_mode&0o6022,'OWNERSHIP')
+            _systemd_require(stat.S_ISREG(info.st_mode) and info.st_uid==0 and not info.st_mode&0o6022,'OWNERSHIP',identifier='systemd_namespace_22')
             try:cap=os.getxattr(path,'security.capability',follow_symlinks=False)
             except OSError as e:
-                require(e.errno in {errno.ENODATA,errno.ENOTSUP,errno.EOPNOTSUPP},'OWNERSHIP');cap=b''
-            require(not cap,'ENVIRONMENT')
+                _systemd_require(e.errno in {errno.ENODATA,errno.ENOTSUP,errno.EOPNOTSUPP},'OWNERSHIP',identifier='systemd_namespace_23');cap=b''
+            _systemd_require(not cap,'ENVIRONMENT',identifier='systemd_namespace_24')
             executables.append([str(path),digest(read(path,64*1024*1024))])
-    require(executables,'IDENTITY')
+    _systemd_require(executables,'IDENTITY',identifier='systemd_namespace_25')
     version=subprocess.run(['/usr/bin/systemctl','--version'],capture_output=True,timeout=5,
         env={'PATH':'/usr/bin:/bin','HOME':'/nonexistent','LANG':'C.UTF-8'})
-    require(version.returncode==0 and len(version.stdout)<=4096
-        and re.match(rb'systemd 255(?:[ .]|$)',version.stdout) is not None,'ENVIRONMENT')
-    require(all(tuple(pwd.getpwnam(item.pw_name))==tuple(item) for item in (entry,nobody))
+    _systemd_require(version.returncode==0 and len(version.stdout)<=4096
+        and re.match(rb'systemd 255(?:[ .]|$)',version.stdout) is not None,'ENVIRONMENT',identifier='systemd_namespace_26')
+    _systemd_require(all(tuple(pwd.getpwnam(item.pw_name))==tuple(item) for item in (entry,nobody))
         and all(tuple(grp.getgrnam(item.gr_name))==tuple(item) for item in group_records)
-        and [tuple(g) for g in grp.getgrall() if entry.pw_name in g.gr_mem]==[tuple(g) for g in memberships],'IDENTITY')
+        and [tuple(g) for g in grp.getgrall() if entry.pw_name in g.gr_mem]==[tuple(g) for g in memberships],'IDENTITY',identifier='systemd_namespace_27')
     return dict(relevance='unrelated',mapping='boolean-minimal',systemd=255,uids=sorted(mapped),
         gids=sorted(groups),resources=resources,executables=executables)
 
@@ -492,53 +500,53 @@ def systemd_identity_snapshot(old_uid,new_uid):
     manager, custom search path, unresolved value or external fragment refuses.
     User-manager/opaque resources remain subject to the existing host review.
     """
-    require(not Path('/run/user/0/systemd').exists(),'ENVIRONMENT')
+    _systemd_require(not Path('/run/user/0/systemd').exists(),'ENVIRONMENT',identifier='systemd_manager_01')
     deadline=time.monotonic()+30
     def command(*args):
-        require(time.monotonic()<deadline,'ENVIRONMENT')
+        _systemd_require(time.monotonic()<deadline,'ENVIRONMENT',identifier='systemd_manager_02')
         result=subprocess.run(['/usr/bin/systemctl','--system','--no-pager',*args],
             capture_output=True,timeout=5,env={'PATH':'/usr/bin:/bin','HOME':'/nonexistent','LANG':'C.UTF-8'})
-        require(result.returncode==0 and len(result.stdout)<=LIMIT,'IDENTITY')
+        _systemd_require(result.returncode==0 and len(result.stdout)<=LIMIT,'IDENTITY',identifier='systemd_manager_03')
         return result.stdout.decode('utf-8',errors='strict')
     version=command('show','--property=Version','--value').strip()
-    require(re.match(r'255(?:[ .-]|$)',version) is not None,'ENVIRONMENT')
+    _systemd_require(re.match(r'255(?:[ .-]|$)',version) is not None,'ENVIRONMENT',identifier='systemd_manager_04')
     paths=command('show','--property=UnitPath','--value').strip().split()
-    require(paths and all(path in SYSTEMD_ROOTS for path in paths),'ENVIRONMENT')
+    _systemd_require(paths and all(path in SYSTEMD_ROOTS for path in paths),'ENVIRONMENT',identifier='systemd_manager_05')
     rows=strict_json(command('list-units','--all','--output=json').encode())
-    require(type(rows) is list and len(rows)<=4096,'IDENTITY')
+    _systemd_require(type(rows) is list and len(rows)<=4096,'IDENTITY',identifier='systemd_manager_06')
     names=[]
     for row in rows:
-        require(type(row) is dict and type(row.get('unit')) is str,'IDENTITY')
+        _systemd_require(type(row) is dict and type(row.get('unit')) is str,'IDENTITY',identifier='systemd_manager_07')
         name=row['unit']
-        require(len(name)<=255 and not name.startswith('-')
-            and re.fullmatch(r'[A-Za-z0-9_@.\\:~-]+',name) is not None,'IDENTITY')
+        _systemd_require(len(name)<=255 and not name.startswith('-')
+            and re.fullmatch(r'[A-Za-z0-9_@.\\:~-]+',name) is not None,'IDENTITY',identifier='systemd_manager_08')
         names.append(name)
-    require(len(set(names))==len(names),'IDENTITY')
+    _systemd_require(len(set(names))==len(names),'IDENTITY',identifier='systemd_manager_09')
     observations=[]
     for offset in range(0,len(names),64):
         text=command('show','--all','--property=Id,LoadState,User,SocketUser,FragmentPath,DropInPaths,Group,SupplementaryGroups,PrivateUsers,DynamicUser,RootDirectory,RootImage','--',*sorted(names)[offset:offset+64])
         for block in text.strip().split('\n\n'):
             fields={}
             for line in block.splitlines():
-                require('=' in line,'IDENTITY');key,value=line.split('=',1)
-                require(key not in fields and key in {'Id','LoadState','User','SocketUser','FragmentPath','DropInPaths','Group','SupplementaryGroups','PrivateUsers','DynamicUser','RootDirectory','RootImage'},'IDENTITY')
+                _systemd_require('=' in line,'IDENTITY',identifier='systemd_manager_10');key,value=line.split('=',1)
+                _systemd_require(key not in fields and key in {'Id','LoadState','User','SocketUser','FragmentPath','DropInPaths','Group','SupplementaryGroups','PrivateUsers','DynamicUser','RootDirectory','RootImage'},'IDENTITY',identifier='systemd_manager_11')
                 fields[key]=value
-            require({'Id','LoadState','FragmentPath','DropInPaths'}<=set(fields)
-                and fields['LoadState'] in {'loaded','masked','not-found'},'IDENTITY')
+            _systemd_require({'Id','LoadState','FragmentPath','DropInPaths'}<=set(fields)
+                and fields['LoadState'] in {'loaded','masked','not-found'},'IDENTITY',identifier='systemd_manager_12')
             for key in ('User','SocketUser'):
                 if key in fields:systemd_uid_value(fields[key],old_uid,new_uid)
-            require(not fields.get('RootDirectory') and not fields.get('RootImage'),'ENVIRONMENT')
+            _systemd_require(not fields.get('RootDirectory') and not fields.get('RootImage'),'ENVIRONMENT',identifier='systemd_manager_13')
             if 'User' in fields:
-                require({'Group','PrivateUsers','DynamicUser'}<=set(fields),'IDENTITY')
+                _systemd_require({'Group','PrivateUsers','DynamicUser'}<=set(fields),'IDENTITY',identifier='systemd_manager_14')
             mode=fields.get('PrivateUsers','no').lower()
-            require(mode in {'no','false','off','0','yes','true','on','1'},'ENVIRONMENT')
+            _systemd_require(mode in {'no','false','off','0','yes','true','on','1'},'ENVIRONMENT',identifier='systemd_manager_15')
             if mode in {'yes','true','on','1'}:
-                require(fields.get('DynamicUser','no').lower() in {'no','false','off','0'}
-                    and bool(fields['FragmentPath']),'ENVIRONMENT')
+                _systemd_require(fields.get('DynamicUser','no').lower() in {'no','false','off','0'}
+                    and bool(fields['FragmentPath']),'ENVIRONMENT',identifier='systemd_manager_16')
             for path in [fields['FragmentPath'],*fields['DropInPaths'].split()]:
-                if path:require(systemd_resource(Path(path)) and '\\' not in path,'IDENTITY')
+                if path:_systemd_require(systemd_resource(Path(path)) and '\\' not in path,'IDENTITY',identifier='systemd_manager_17')
             observations.append(fields)
-    require(len(observations)==len(names) and {v['Id'] for v in observations}==set(names),'IDENTITY')
+    _systemd_require(len(observations)==len(names) and {v['Id'] for v in observations}==set(names),'IDENTITY',identifier='systemd_manager_18')
     return digest(canonical(dict(version=version,paths=paths,units=sorted(observations,key=lambda v:v['Id']))))
 
 
@@ -616,42 +624,42 @@ def systemd_manager_resolution():
 def systemd_inactive_link(path):
     """Prove present non-resolution, not permanent irrelevance or executable identity."""
     path=Path(path)
-    require(path.suffix in {'.service','.socket','.target','.timer','.path','.mount','.automount','.swap','.slice','.device'}
+    _systemd_require(path.suffix in {'.service','.socket','.target','.timer','.path','.mount','.automount','.swap','.slice','.device'}
         and any(path.is_relative_to(Path(root)) for root in SYSTEMD_ROOTS
-            if '/user' not in root and '/xdg/' not in root),'ENVIRONMENT')
+            if '/user' not in root and '/xdg/' not in root),'ENVIRONMENT',identifier='systemd_link_01')
     link=systemd_link_fingerprint(path)
     target=Path(link['target']);target=target if target.is_absolute() else path.parent/target
     target=Path(os.path.normpath(str(target)))
-    require(any(target.is_relative_to(Path(root)) for root in SYSTEMD_ROOTS),'ENVIRONMENT')
+    _systemd_require(any(target.is_relative_to(Path(root)) for root in SYSTEMD_ROOTS),'ENVIRONMENT',identifier='systemd_link_02')
     names={path.name,target.name}
     for name in tuple(names):
         if '@' in name:
             stem,suffix=name.rsplit('.',1);names.add(stem.partition('@')[0]+'@.'+suffix)
-    require(all(re.fullmatch(r'[A-Za-z0-9_@.\\:~-]+',n) is not None for n in names),'IDENTITY')
+    _systemd_require(all(re.fullmatch(r'[A-Za-z0-9_@.\\:~-]+',n) is not None for n in names),'IDENTITY',identifier='systemd_link_03')
     manager=systemd_manager_resolution()
     def states(snapshot):
         result=[]
         for item in snapshot['units']:
-            require(type(item) is dict and type(item.get('unit')) is str,'IDENTITY')
+            _systemd_require(type(item) is dict and type(item.get('unit')) is str,'IDENTITY',identifier='systemd_link_04')
             if item['unit'] not in names:continue
-            require(item.get('load')=='not-found' and item.get('active')=='inactive'
+            _systemd_require(item.get('load')=='not-found' and item.get('active')=='inactive'
                 and item.get('sub')=='dead' and not item.get('following')
-                and item.get('job') in {None,'',0,'0'},'LIFECYCLE')
+                and item.get('job') in {None,'',0,'0'},'LIFECYCLE',identifier='systemd_link_05')
             result.append(item)
         for job in snapshot['jobs']:
-            require(type(job) is dict and type(job.get('unit')) is str,'IDENTITY')
-            require(job['unit'] not in names,'LIFECYCLE')
+            _systemd_require(type(job) is dict and type(job.get('unit')) is str,'IDENTITY',identifier='systemd_link_06')
+            _systemd_require(job['unit'] not in names,'LIFECYCLE',identifier='systemd_link_07')
         return sorted(result,key=lambda v:v['unit'])
     observed=states(manager)
     candidates={str(path),str(target)}
     candidates.update(str(Path(root)/name) for root in manager['paths'] for name in names)
-    require(len(candidates)<=260,'IDENTITY')
+    _systemd_require(len(candidates)<=260,'IDENTITY',identifier='systemd_link_08')
     missing={name:systemd_absence(Path(name),allowed_units=names) for name in sorted(candidates)}
     second=systemd_manager_resolution()
-    require(second['version']==manager['version'] and second['paths']==manager['paths']
-        and states(second)==observed,'IDENTITY')
-    require({name:systemd_absence(Path(name),allowed_units=names) for name in sorted(candidates)}==missing
-        and systemd_link_fingerprint(path)==link,'IDENTITY')
+    _systemd_require(second['version']==manager['version'] and second['paths']==manager['paths']
+        and states(second)==observed,'IDENTITY',identifier='systemd_link_09')
+    _systemd_require({name:systemd_absence(Path(name),allowed_units=names) for name in sorted(candidates)}==missing
+        and systemd_link_fingerprint(path)==link,'IDENTITY',identifier='systemd_link_10')
     return dict(classification='inactive-unresolvable',link=link,search=manager['paths'],
         version=manager['version'],states=observed,absence=missing)
 
@@ -683,8 +691,9 @@ def identity_admission_feedback(old_uid,new_uid,protected_gids):
         and all(type(n) is int and 0<n<2**32-1 for n in protected_gids),'CONFIG')
     counts={};records=[];system=set();other=set();visited=set();links=[]
     sampled=0;files=0;incomplete=False
-    def note(stage,category,code):
-        key=(stage,category,code);counts[key]=min(4096,counts.get(key,0)+1)
+    def note(stage,category,code,reason='unknown'):
+        reason=reason if type(reason) is str and reason in REFUSAL_CHECKS else 'unknown'
+        key=(stage,category,code,reason);counts[key]=min(4096,counts.get(key,0)+1)
     def check(stage,call):
         nonlocal incomplete
         if time.monotonic()>=deadline:
@@ -695,7 +704,7 @@ def identity_admission_feedback(old_uid,new_uid,protected_gids):
             incomplete=True
             code=error.code if error.code in CODES else 'UNKNOWN'
             category={'OWNERSHIP':'conflict','ENVIRONMENT':'unsupported'}.get(code,'refused')
-            note(stage,category,code)
+            note(stage,category,code,refusal_details(error)['check'])
         except (FileNotFoundError,PermissionError,OSError,subprocess.SubprocessError):
             incomplete=True;note(stage,'unavailable','UNKNOWN')
         except Exception:
@@ -776,7 +785,7 @@ def identity_admission_feedback(old_uid,new_uid,protected_gids):
         evidence_complete=not incomplete,complete=not incomplete,predicates_satisfied=satisfied,
         eligible=satisfied,elapsed_ms=max(0,int((finished-started)*1000)),
         process_samples=min(sampled,MAX_PROCESSES),unit_records=len(records),
-        refusals=[dict(stage=s,category=c,code=k,count=n) for (s,c,k),n in sorted(counts.items())])
+        refusals=[dict(stage=s,category=c,code=k,reason=r,count=n) for (s,c,k,r),n in sorted(counts.items())])
 
 
 def identity_evidence(runtime,boundary,new_uid,old_uid,review_path,store):

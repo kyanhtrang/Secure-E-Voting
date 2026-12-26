@@ -587,6 +587,14 @@ is cached as transaction authorization or substituted for retained-resource proo
 
 ### Read-only developer feedback, before expensive execution
 
+Consolidated correction localization: feedback records now include a fixed
+allowlisted `reason` identifying the innermost production predicate. The
+systemd_manager, systemd_link and systemd_namespace numeric identifiers follow
+source order within the corresponding production function; they reveal no unit,
+identity or configuration value. Unknown or injected identifiers become unknown.
+The first localization iteration preserves predicate evaluation and refusal
+policy. An unsupported semantic class is not accepted merely by labeling it.
+
 The internal production `identity_admission_feedback` function invokes the actual
 manager snapshot, process observer, link validator and whole installed-unit
 aggregate checker. It does not reconstruct their predicates or change admission.

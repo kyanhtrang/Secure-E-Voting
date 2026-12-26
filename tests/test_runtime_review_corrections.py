@@ -1348,6 +1348,31 @@ def test_feedback_unavailable_process_does_not_hide_later_conflict(dangling_syst
     assert 'SECRET_CANARY' not in json.dumps(result)
 
 
+@pytest.mark.parametrize('reason',['systemd_manager_01','systemd_link_06','systemd_namespace_05','PRIVATE_CANARY'])
+def test_feedback_predicate_reason_is_allowlisted(reason):
+    t._systemd_require(True,'IDENTITY',identifier=reason)
+    with pytest.raises(ReviewRefused) as error:
+        t._systemd_require(False,'IDENTITY',identifier=reason)
+    assert error.value.code=='IDENTITY'
+    details=t.refusal_details(error.value)
+    assert details['check']==(reason if reason in t.REFUSAL_CHECKS else 'unknown')
+    assert 'PRIVATE_CANARY' not in json.dumps(details)
+
+
+@linux
+def test_feedback_reports_innermost_production_predicate(dangling_systemd_lab,monkeypatch):
+    root,search,link,manager=dangling_systemd_lab
+    manager['units']=[dict(unit=link.name,load='loaded',active='active',sub='running')]
+    (search/'dynamic.service').write_bytes(b'[Service]\nDynamicUser=yes\nPrivateUsers=yes\n')
+    def manager_refusal(*args):t._systemd_require(False,'IDENTITY',identifier='systemd_manager_01')
+    monkeypatch.setattr(t,'systemd_identity_snapshot',manager_refusal)
+    result=t.identity_admission_feedback(999,30050,[988])
+    assert all(v['reason'] in t.REFUSAL_CHECKS or v['reason']=='unknown' for v in result['refusals'])
+    assert any(v['stage']=='manager' and v['reason']=='systemd_manager_01' for v in result['refusals'])
+    assert any(v['stage']=='link' and v['reason'].startswith('systemd_link_') for v in result['refusals'])
+    assert any(v['stage']=='aggregate' and v['reason'].startswith('systemd_namespace_') for v in result['refusals'])
+
+
 def systemd_diagnostic_payload():
     import yaml,ast
     value=yaml.safe_load((Path(t.__file__).parents[1]/'.github/workflows/guarded-full-election-e2e.yml').read_text())
