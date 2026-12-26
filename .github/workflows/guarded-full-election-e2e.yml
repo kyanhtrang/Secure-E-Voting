@@ -3,10 +3,195 @@ name: Complete real election through guarded transport
   push:
     branches: [feat/guarded-local-runtime]
   workflow_dispatch:
+    inputs:
+      diagnostic_only:
+        description: 'Read-only baseline systemd diagnostic; NOT release acceptance'
+        type: boolean
+        default: false
 permissions:
   contents: read
 jobs:
+  systemd-diagnostic-only:
+    name: 'Systemd diagnostic ONLY - NOT release acceptance'
+    if: github.event_name == 'workflow_dispatch' && inputs.diagnostic_only
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: '3.11.9'
+      - name: 'Bounded baseline observation - no election or acceptance'
+        shell: bash --noprofile --norc -euo pipefail {0}
+        run: |
+          sudo -n timeout --signal=TERM --kill-after=10s 180s python3 -I -S -B - <<'PY'
+          import ast,collections,contextlib,hashlib,json,os,re,stat,subprocess,time,errno
+          from pathlib import Path
+          deadline=time.monotonic()+150
+          allowed={'CONFIG','ENVIRONMENT','SOURCE','IDENTITY','OWNERSHIP','LIFECYCLE','APPROVAL_REQUIRED','ROLE','ASSET_BOUNDARY'}
+          def safe_unit(value):
+              return value if type(value) is str and len(value)<=180 and re.fullmatch(r'[A-Za-z0-9_@.\\:~-]+',value) else 'unknown'
+          def category(value,choices):return value if type(value) is str and value in choices else 'unknown'
+          def identity(value):
+              if not value:return 'default'
+              if value.isdecimal():return 'root' if int(value)==0 else ('uid999' if int(value)==999 else 'numeric-other')
+              return 'static-name' if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_-]*',value) else 'unresolved'
+          emitted=[0]
+          def emit(event,**values):
+              if emitted[0]>=79 and event!='summary':return
+              emitted[0]+=1
+              # Only callers below construct fixed fields and preclassified values.
+              print('SYSTEMD_DIAGNOSTIC '+json.dumps(dict(event=event,**values),sort_keys=True),flush=True)
+          class Refusal(Exception):
+              def __init__(self,code):self.code=code
+          def require(value,code='CONFIG'):
+              if not value:raise Refusal(code)
+          def canonical(value):return json.dumps(value,sort_keys=True,separators=(',',':'),ensure_ascii=True,allow_nan=False).encode()
+          def digest(raw):return hashlib.sha256(raw).hexdigest()
+          def strict_json(raw):
+              def pairs(values):
+                  result={}
+                  for key,value in values:
+                      require(key not in result,'IDENTITY');result[key]=value
+                  return result
+              return json.loads(raw,object_pairs_hook=pairs)
+          scope=dict(globals(),ReviewRefused=Refusal,LIMIT=2000000,REFUSAL_CHECKS=frozenset())
+          tree=ast.parse(Path('deployment/local_runtime_transition.py').read_text())
+          selected=[n for n in tree.body if isinstance(n,ast.FunctionDef) and (n.name.startswith('systemd_') or n.name in {'bounded_bytes','directory','read','diagnostic_check'})]
+          assign=[n for n in tree.body if (isinstance(n,ast.Assign) and any(isinstance(t,ast.Name) and t.id in {'SYSTEMD_ROOTS','SYSTEMD_UID_PROPERTIES'} for t in n.targets)) or (isinstance(n,ast.AugAssign) and isinstance(n.target,ast.Name) and n.target.id=='SYSTEMD_ROOTS')]
+          scope['contextmanager']=contextlib.contextmanager
+          exec(compile(ast.Module(body=assign+selected,type_ignores=[]),'reviewed-systemd-functions','exec'),scope)
+          roots=scope['SYSTEMD_ROOTS']
+          def path_class(value):
+              if not value:return 'absent'
+              for prefix,label in (('/etc/systemd','etc'),('/run/systemd/generator','generated'),('/run/systemd','runtime'),('/usr/lib/systemd','usr-lib'),('/lib/systemd','lib'),('/usr/local/lib/systemd','usr-local')):
+                  if str(value).startswith(prefix+'/'):return label
+              return 'other'
+          def error_kind(error):
+              code=getattr(error,'code',None)
+              result=code if type(code) is str and code in allowed else ('missing' if isinstance(error,FileNotFoundError) else 'unknown')
+              reason='unknown';line=0;trace=error.__traceback__
+              while trace:
+                  name=trace.tb_frame.f_code.co_name
+                  if name in {'systemd_namespace_evidence','systemd_unit_text','systemd_check_units','states','systemd_absence'}:
+                      line=trace.tb_lineno;reason=name
+                      props=trace.tb_frame.f_locals.get('properties',{})
+                      if name=='systemd_namespace_evidence' and isinstance(props,dict):
+                          if any(v.lower() in {'yes','true','on','1'} for v in props.get('DynamicUser',[])):reason='dynamic-user'
+                  trace=trace.tb_next
+              return result,reason,line
+          emit('mode',classification='DIAGNOSTIC_ONLY_NOT_RELEASE_ACCEPTANCE',observation='baseline-runner',
+               preceding_election_reproduced=False,max_records=4096,max_output_records=80,budget_seconds=150)
+          for key in ('ImageOS','ImageVersion'):
+              value=os.environ.get(key,'unknown')
+              emit('runner',field=key,value=value if re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',value) else 'unknown')
+          manager=None
+          try:
+              manager=scope['systemd_manager_resolution']()
+              emit('manager',version=manager['version'] if re.fullmatch(r'[0-9A-Za-z.+~-]{1,80}',manager['version']) else 'unknown',
+                   search_roots=len(manager['paths']),jobs=min(len(manager['jobs']),4096))
+              for index,path in enumerate(manager['paths']):emit('precedence',index=index,root=path_class(path+'/probe.service'))
+          except BaseException as error:
+              code,reason,line=error_kind(error);emit('manager-refusal',code=code,reason=reason,line=line)
+          names={'systemd-networkd.service'}
+          if manager:
+              for item in manager['units']:
+                  if item.get('unit') in names:
+                      emit('networkd-state',load=category(item.get('load'),{'loaded','not-found','masked','error','bad-setting','merged','stub'}),
+                           active=category(item.get('active'),{'active','inactive','failed','activating','deactivating','reloading'}),
+                           sub=category(item.get('sub'),{'running','dead','failed','exited','start','stop','listening'}),
+                           following=bool(item.get('following')),job=bool(item.get('job')))
+              for job in manager['jobs']:
+                  if job.get('unit') in names:emit('networkd-job',present=True)
+              # Target is known and already observed; this query can load it only if absent.
+              # Do not issue it for an absent name.
+              if any(item.get('unit') in names for item in manager['units']):
+                  result=subprocess.run(['/usr/bin/systemctl','--system','--no-pager','show',
+                      '--property=FragmentPath,DropInPaths,User,Group,PrivateUsers,DynamicUser','systemd-networkd.service'],
+                      capture_output=True,timeout=5,env={'PATH':'/usr/bin:/bin','LANG':'C.UTF-8'})
+                  if result.returncode==0 and len(result.stdout)<16384:
+                      props=dict(line.split('=',1) for line in result.stdout.decode().splitlines() if '=' in line)
+                      emit('networkd-effective',fragment=path_class(props.get('FragmentPath')),dropins=bool(props.get('DropInPaths')),
+                           user=identity(props.get('User','')),group=identity(props.get('Group','')),
+                           private_users=category(props.get('PrivateUsers'),{'yes','no','true','false'}),
+                           dynamic_user=category(props.get('DynamicUser'),{'yes','no','true','false'}))
+          records=[];system=set();other=set();visited=set();counts=collections.Counter();out_count=0;complete=True;total=0
+          suffixes={'.service','.socket','.timer','.target','.path','.mount','.automount','.slice','.scope','.swap','.device','.conf'}
+          for folder in roots:
+              base=Path(folder)
+              if not base.exists():continue
+              actual=base.resolve()
+              if actual in visited:continue
+              visited.add(actual)
+              def fail(_):raise Refusal('OWNERSHIP')
+              try:
+                  for directory,dirs,files in os.walk(base,followlinks=False,onerror=fail):
+                      if time.monotonic()>deadline or len(records)>=4096:complete=False;break
+                      for name in files:
+                          path=Path(directory)/name
+                          if path.suffix not in suffixes:continue
+                          unit=scope['systemd_unit_name'](path);origin=unit
+                          if time.monotonic()>deadline or total>8388608:complete=False;break
+                          try:
+                              if path.is_symlink():
+                                  if unit in names:
+                                      current=path
+                                      for hop in range(8):
+                                          info=current.lstat()
+                                          emit('networkd-link',hop=hop,location=path_class(current),root_owned=info.st_uid==0,
+                                               protected_parent=not bool(current.parent.stat().st_mode&0o022))
+                                          if not current.is_symlink():break
+                                          target=Path(os.readlink(current));target=target if target.is_absolute() else current.parent/target
+                                          emit('networkd-target',hop=hop,location=path_class(target),exists=target.exists(),name=safe_unit(target.name))
+                                          current=target
+                                          if not current.exists() and not current.is_symlink():break
+                                  raw,origin,absence=scope['systemd_unit_link'](path)
+                                  if raw is None:
+                                      counts['inactive-unresolvable' if absence else 'masked']+=1;continue
+                              else:raw=scope['bounded_bytes'](path,1000000)
+                              total+=len(raw);records.append((unit,raw,origin))
+                              (system if '/user' not in folder and '/xdg/' not in folder else other).add(unit)
+                              props={}
+                              for line in scope['systemd_lines'](raw):
+                                  if '=' in line and not line.startswith('['):
+                                      key,value=line.split('=',1);props.setdefault(key.strip(),[]).append(value.strip())
+                              if any(v.lower() in {'yes','true','on','1'} for v in props.get('DynamicUser',[])) and out_count<60:
+                                  emit('dynamic-unit',unit=safe_unit(unit),user=identity(props.get('User',[''])[-1]),
+                                       group=identity(props.get('Group',[''])[-1]),
+                                       private_users=category(props.get('PrivateUsers',['no'])[-1],{'yes','no','true','false','on','off'}),
+                                       root_image=bool(props.get('RootImage') or props.get('RootDirectory')),
+                                       ambient_capabilities=bool(props.get('AmbientCapabilities')))
+                                  out_count+=1
+                          except BaseException as error:
+                              code,reason,line=error_kind(error);counts[code+':'+reason]+=1
+                              if out_count<60:
+                                  emit('collection-refusal',unit=safe_unit(unit),code=code,reason=reason,line=line);out_count+=1
+              except BaseException as error:
+                  code,reason,line=error_kind(error);counts[code+':'+reason]+=1;complete=False
+          # Evaluate all grouped fragments without claiming these are independent acceptance graphs.
+          groups=collections.defaultdict(list)
+          for record in records:groups[record[0]].append(record)
+          for name,group in groups.items():
+              if time.monotonic()>deadline:complete=False;break
+              try:scope['systemd_check_units'](group,999,30050,system_units=system-other)
+              except BaseException as error:
+                  code,reason,line=error_kind(error);counts[code+':'+reason]+=1
+                  if out_count<60:emit('unit-refusal',unit=safe_unit(name),code=code,reason=reason,line=line);out_count+=1
+          try:
+              require(time.monotonic()<deadline,'ENVIRONMENT')
+              scope['systemd_check_units'](records,999,30050,system_units=system-other)
+              emit('aggregate',result='no-refusal-observed',release_acceptance=False)
+          except BaseException as error:
+              code,reason,line=error_kind(error);emit('aggregate',result='refused',code=code,reason=reason,line=line,release_acceptance=False)
+          emit('summary',records=len(records),unit_names=len(groups),complete=complete,refusal_categories=dict(counts),
+               observation='baseline-runner',post_election_state='not-observed',release_acceptance=False)
+          
+          PY
   guarded-full-election-e2e:
+    if: github.event_name != 'workflow_dispatch' || !inputs.diagnostic_only
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:

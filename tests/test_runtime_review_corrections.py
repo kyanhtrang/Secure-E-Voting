@@ -1220,3 +1220,44 @@ def test_nonloading_job_listing_format_is_strict(monkeypatch,job_text,refused):
     else:
         value=t.systemd_manager_resolution()
         assert len(value['jobs'])==(0 if not job_text else 1)
+
+
+def systemd_diagnostic_payload():
+    import yaml,ast
+    value=yaml.safe_load((Path(t.__file__).parents[1]/'.github/workflows/guarded-full-election-e2e.yml').read_text())
+    job=value['jobs']['systemd-diagnostic-only']
+    command=job['steps'][-1]['run']
+    code=command.split("<<'PY'\n",1)[1].rsplit('\nPY',1)[0]
+    ast.parse(code)
+    return value,job,code
+
+
+def test_diagnostic_routing_preserves_normal_acceptance():
+    value,job,code=systemd_diagnostic_payload()
+    assert value['on']['workflow_dispatch']['inputs']['diagnostic_only']['default'] is False
+    assert job['if']=="github.event_name == 'workflow_dispatch' && inputs.diagnostic_only"
+    assert value['jobs']['guarded-full-election-e2e']['if']=="github.event_name != 'workflow_dispatch' || !inputs.diagnostic_only"
+    assert job['runs-on']=='ubuntu-24.04' and job['timeout-minutes']==5
+    assert '180s python3 -I -S -B' in job['steps'][-1]['run']
+    assert value['permissions']=={'contents':'read'}
+    assert 'NOT release acceptance' in job['name']
+    assert 'upload-artifact' not in str(job)
+    assert 'state' in code and 'post_election_state' in code
+
+
+def test_diagnostic_field_filters_and_output_bound(capsys):
+    import ast
+    _,_,code=systemd_diagnostic_payload()
+    tree=ast.parse(code)
+    names={'safe_unit','category','identity','emit'}
+    nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
+    scope={'re':__import__('re'),'json':json,'emitted':[0]}
+    exec(compile(ast.Module(body=nodes,type_ignores=[]),'actual-diagnostic-output','exec'),scope)
+    assert scope['safe_unit']('/private/SECRET_CANARY')=='unknown'
+    assert scope['identity']('SECRET_CANARY=$password')=='unresolved'
+    assert scope['category']('SECRET_CANARY',{'yes','no'})=='unknown'
+    for i in range(100):scope['emit']('test',value='bounded')
+    scope['emit']('summary',release_acceptance=False)
+    lines=capsys.readouterr().out.splitlines()
+    assert len(lines)==80 and 'SECRET_CANARY' not in '\n'.join(lines)
+    assert json.loads(lines[-1].split(' ',1)[1])['release_acceptance'] is False
